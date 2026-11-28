@@ -1,0 +1,8 @@
+# Miles runtime dependencies
+Flask>=3.0            # web server (server.py)
+PyYAML>=6.0          # config.yaml
+openai>=1.40         # Lumen gateway: chat + speech-to-text
+elevenlabs>=1.0      # text-to-speech (spoken replies)
+pypdf>=4.0           # read .pdf documents
+python-docx>=1.1     # read .docx documents
+cryptography>=42.0   # self-signed cert for local HTTPS (mic needs a secure context)

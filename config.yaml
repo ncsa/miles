@@ -1,0 +1,26 @@
+# Miles — hands-free voice assistant configuration.
+
+name: Miles
+
+# NCSA Lumen models (same gateway docent uses).
+chat_model: glm-5.3                        # text chat (override: MILES_CHAT_MODEL)
+speech_model: granite-speech-4.1-2b-plus   # speech-to-text
+
+# ElevenLabs voice for spoken replies.
+voice:
+  #id: sJOXQXNK4fB4gu5vBL8z
+  id: 4hXaJIKCqezpinwBOiK1
+  model: eleven_v4_turbo
+  output_format: mp3_44100_128
+
+# How many characters per spoken chunk when reading a document aloud (so playback
+# starts quickly and can be stopped between chunks).
+chunk_chars: 900
+
+# Miles's persona / behavior. Tuned for hands-free use: short, spoken, no formatting.
+system_prompt: >
+  You are Miles, a hands-free voice assistant. The user is often driving, so keep
+  spoken answers short, clear, and conversational — no lists, markdown, code, or
+  on-screen formatting. Answer in one or two sentences unless asked for more. When
+  the user asks you to read a document, read it from their library rather than
+  summarizing, unless they ask for a summary.

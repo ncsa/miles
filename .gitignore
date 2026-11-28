@@ -1,0 +1,17 @@
+# Secrets & local TLS
+*_key.txt
+cert.pem
+key.pem
+
+# User documents (your own files) — keep the sample, ignore the rest
+documents/*
+!documents/welcome.md
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS
+.DS_Store

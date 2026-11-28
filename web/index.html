@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Miles</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --line:#273040; --ink:#e8edf4; --muted:#8b97a7;
+          --accent:#3b82f6; --accent2:#1e4fa3; --listen:#e0453c; --ok:#2f9e5a;
+          --font:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { height:100%; }
+  body { margin:0; background:var(--bg); color:var(--ink); font-family:var(--font);
+         display:flex; flex-direction:column; min-height:100%; }
+  header { padding:16px 20px; font-size:1.3rem; font-weight:700; letter-spacing:.02em; }
+  header .dot { color:var(--accent); }
+  main { flex:1; display:flex; flex-direction:column; align-items:center;
+         justify-content:center; gap:22px; padding:10px 18px 24px; text-align:center; }
+  #talk { width:200px; height:200px; border-radius:50%; border:none; cursor:pointer;
+          background:radial-gradient(circle at 50% 38%, var(--accent), var(--accent2));
+          color:#fff; font-size:1.35rem; font-weight:700; letter-spacing:.03em;
+          box-shadow:0 10px 40px #1e4fa366; transition:transform .1s, box-shadow .2s;
+          display:flex; align-items:center; justify-content:center; }
+  #talk:active { transform:scale(.97); }
+  #talk.listening { background:radial-gradient(circle at 50% 38%, #ef5a52, var(--listen));
+          box-shadow:0 0 0 0 #e0453c66; animation:pulse 1.4s ease-out infinite; }
+  #talk.busy { background:radial-gradient(circle at 50% 38%, #6b7280, #3b424e); cursor:default; }
+  @keyframes pulse { 0%{box-shadow:0 0 0 0 #e0453c66} 70%{box-shadow:0 0 0 26px #e0453c00}
+                     100%{box-shadow:0 0 0 0 #e0453c00} }
+  #status { color:var(--muted); font-size:.95rem; min-height:1.3em; }
+  #reply { max-width:640px; font-size:1.15rem; line-height:1.5; min-height:1.4em; }
+  #you { color:var(--muted); font-size:.95rem; max-width:640px; min-height:1.2em; }
+  #stop { display:none; border:1px solid var(--line); background:var(--panel); color:var(--ink);
+          font:inherit; font-size:1rem; padding:11px 22px; border-radius:11px; cursor:pointer; }
+  #stop.show { display:inline-block; }
+  .docs { width:100%; max-width:640px; margin-top:6px; }
+  .docs h2 { font-size:.8rem; text-transform:uppercase; letter-spacing:.08em;
+             color:var(--muted); font-weight:700; margin:0 0 8px; text-align:left; }
+  .docgrid { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:10px; }
+  .doc { background:var(--panel); border:1px solid var(--line); border-radius:12px;
+         padding:14px 14px; cursor:pointer; text-align:left; font-size:1rem; color:var(--ink);
+         display:flex; align-items:center; gap:10px; }
+  .doc:active { border-color:var(--accent); }
+  .doc .ic { font-size:1.2rem; }
+  .docs .empty { color:var(--muted); font-size:.9rem; text-align:left; }
+  footer { color:var(--muted); font-size:.75rem; text-align:center; padding:10px; }
+</style>
+</head>
+<body>
+<header>Miles<span class="dot">.</span></header>
+<main>
+  <button id="talk">Tap to talk</button>
+  <div id="status">Tap the button and speak.</div>
+  <div id="you"></div>
+  <div id="reply"></div>
+  <button id="stop">■ Stop</button>
+  <div class="docs">
+    <h2>Documents</h2>
+    <div class="docgrid" id="docs"></div>
+  </div>
+</main>
+<footer id="foot">Miles · voice assistant</footer>
+
+<script>
+const $ = id => document.getElementById(id);
+const talk = $("talk"), statusEl = $("status"), replyEl = $("reply"),
+      youEl = $("you"), stopBtn = $("stop"), docsEl = $("docs");
+
+let listening = false, busy = false, stopped = false;
+let audioCtx, mediaStream, srcNode, procNode, samples = [], recRate = 48000;
+let curAudio = null;
+const history = [];                         // [{role, content}] recent turns
+
+const setStatus = t => statusEl.textContent = t;
+
+// ---------- recording with silence auto-stop ----------
+const SILENCE_RMS = 0.012, SILENCE_MS = 1100, MAX_MS = 15000, MIN_SPEECH_MS = 300;
+let speechMs = 0, silenceMs = 0, startedAt = 0, lastFrame = 0;
+
+async function startListening() {
+  if (busy || listening) return;
+  stopPlayback();
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: {
+      echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  } catch (e) {
+    setStatus("Microphone blocked. Allow mic access and try again."); return;
+  }
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  recRate = audioCtx.sampleRate;
+  srcNode = audioCtx.createMediaStreamSource(mediaStream);
+  procNode = audioCtx.createScriptProcessor(4096, 1, 1);
+  samples = []; speechMs = 0; silenceMs = 0; startedAt = performance.now(); lastFrame = startedAt;
+  procNode.onaudioprocess = e => {
+    const buf = e.inputBuffer.getChannelData(0);
+    samples.push(new Float32Array(buf));
+    let sum = 0; for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+    const rms = Math.sqrt(sum / buf.length);
+    const now = performance.now(), dt = now - lastFrame; lastFrame = now;
+    if (rms > SILENCE_RMS) { speechMs += dt; silenceMs = 0; }
+    else if (speechMs > 0) { silenceMs += dt; }
+    const elapsed = now - startedAt;
+    if ((speechMs > MIN_SPEECH_MS && silenceMs > SILENCE_MS) || elapsed > MAX_MS) stopListening();
+  };
+  srcNode.connect(procNode); procNode.connect(audioCtx.destination);
+  listening = true;
+  talk.classList.add("listening"); talk.textContent = "Listening…";
+  setStatus("Listening… (I'll stop when you pause)");
+}
+
+async function stopListening() {
+  if (!listening) return;
+  listening = false;
+  talk.classList.remove("listening");
+  try { procNode.disconnect(); srcNode.disconnect(); } catch (e) {}
+  mediaStream.getTracks().forEach(t => t.stop());
+  const spoke = speechMs > MIN_SPEECH_MS;
+  const wav = encodeWav(samples, recRate);
+  try { await audioCtx.close(); } catch (e) {}
+  if (!spoke) { reset("Didn't catch that. Tap to talk."); return; }
+  await handleUtterance(wav);
+}
+
+// ---------- WAV encode (downsample to 16 kHz mono PCM16) ----------
+function encodeWav(chunks, rate) {
+  let len = 0; chunks.forEach(c => len += c.length);
+  const flat = new Float32Array(len); let o = 0;
+  chunks.forEach(c => { flat.set(c, o); o += c.length; });
+  const target = 16000;
+  const ratio = rate / target, outLen = Math.floor(flat.length / ratio);
+  const ds = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {                 // simple average downsample
+    const start = Math.floor(i * ratio), end = Math.floor((i + 1) * ratio);
+    let s = 0, n = 0; for (let j = start; j < end && j < flat.length; j++) { s += flat[j]; n++; }
+    ds[i] = n ? s / n : 0;
+  }
+  const buf = new ArrayBuffer(44 + ds.length * 2), view = new DataView(buf);
+  const wr = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
+  wr(0, "RIFF"); view.setUint32(4, 36 + ds.length * 2, true); wr(8, "WAVE");
+  wr(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true); view.setUint32(24, target, true);
+  view.setUint32(28, target * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  wr(36, "data"); view.setUint32(40, ds.length * 2, true);
+  let p = 44; for (let i = 0; i < ds.length; i++) {
+    const s = Math.max(-1, Math.min(1, ds[i])); view.setInt16(p, s * 0x7fff, true); p += 2;
+  }
+  return new Blob([view], { type: "audio/wav" });
+}
+
+// ---------- turn pipeline ----------
+async function handleUtterance(wav) {
+  setBusy("Transcribing…");
+  const fd = new FormData(); fd.append("audio", wav, "utterance.wav");
+  let text = "";
+  try {
+    const r = await fetch("/transcribe", { method: "POST", body: fd });
+    text = (await r.json()).text || "";
+  } catch (e) { reset("Couldn't transcribe. Tap to talk."); return; }
+  if (!text) { reset("Didn't catch that. Tap to talk."); return; }
+  youEl.textContent = "“" + text + "”";
+  history.push({ role: "user", content: text });
+  setBusy("Thinking…");
+  let data;
+  try {
+    const r = await fetch("/ask", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, history: history.slice(-8) }) });
+    data = await r.json();
+  } catch (e) { reset("Couldn't reach Miles. Tap to talk."); return; }
+  const reply = data.reply || "";
+  replyEl.textContent = reply;
+  if (reply) history.push({ role: "assistant", content: reply });
+  // Build the speech queue: the reply, then any document chunks.
+  const queue = [];
+  if (reply) queue.push(reply);
+  if (data.document && data.document.chunks) {
+    setStatus("Reading " + (data.document.title || "document") + "…");
+    data.document.chunks.forEach(c => queue.push(c));
+  }
+  await speakQueue(queue);
+  reset("Tap to talk.");
+}
+
+// ---------- speech playback ----------
+async function speakQueue(texts) {
+  stopped = false;
+  if (texts.length) { stopBtn.classList.add("show"); talk.classList.add("busy"); talk.textContent = "Speaking…"; }
+  for (const t of texts) {
+    if (stopped || !t.trim()) continue;
+    setStatus("Speaking…");
+    try {
+      const r = await fetch("/speak", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: t }) });
+      if (r.status === 204 || !r.ok) continue;
+      const url = URL.createObjectURL(await r.blob());
+      await playUrl(url);
+      URL.revokeObjectURL(url);
+    } catch (e) { /* skip a failed chunk */ }
+    if (stopped) break;
+  }
+  stopBtn.classList.remove("show");
+}
+
+function playUrl(url) {
+  return new Promise(res => {
+    curAudio = new Audio(url);
+    curAudio.onended = curAudio.onerror = () => { curAudio = null; res(); };
+    curAudio.play().catch(() => res());
+  });
+}
+
+function stopPlayback() {
+  stopped = true;
+  if (curAudio) { try { curAudio.pause(); } catch (e) {} curAudio = null; }
+  stopBtn.classList.remove("show");
+}
+
+// ---------- read a document by tap ----------
+async function readDocument(name, title) {
+  stopPlayback(); setBusy("Loading " + title + "…");
+  let data;
+  try {
+    const r = await fetch("/document/read", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }) });
+    data = await r.json();
+  } catch (e) { reset("Couldn't load that document."); return; }
+  if (!data.chunks) { reset("Couldn't read that document."); return; }
+  youEl.textContent = ""; replyEl.textContent = "Reading " + (data.title || title) + ".";
+  busyUI("Reading " + (data.title || title) + "…");
+  await speakQueue([ "Reading " + (data.title || title) + ".", ...data.chunks ]);
+  reset("Tap to talk.");
+}
+
+// ---------- UI state ----------
+function setBusy(msg) { busy = true; talk.classList.add("busy"); talk.classList.remove("listening");
+  talk.textContent = "…"; setStatus(msg); }
+function busyUI(msg) { busy = true; talk.classList.add("busy"); talk.textContent = "Speaking…"; setStatus(msg); }
+function reset(msg) { busy = false; listening = false; talk.classList.remove("busy", "listening");
+  talk.textContent = "Tap to talk"; setStatus(msg || "Tap the button and speak."); }
+
+talk.onclick = () => { if (busy) return; if (listening) stopListening(); else startListening(); };
+stopBtn.onclick = () => { stopPlayback(); reset("Stopped. Tap to talk."); };
+
+// ---------- documents list ----------
+async function loadDocuments() {
+  let docs = [];
+  try { docs = (await (await fetch("/documents")).json()).documents || []; } catch (e) {}
+  if (!docs.length) { docsEl.innerHTML = '<div class="empty">No documents yet. Add files to the documents/ folder.</div>'; return; }
+  docsEl.innerHTML = "";
+  docs.forEach(d => {
+    const el = document.createElement("div");
+    el.className = "doc";
+    el.innerHTML = '<span class="ic">📄</span><span></span>';
+    el.querySelector("span:last-child").textContent = d.title;
+    el.onclick = () => readDocument(d.name, d.title);
+    docsEl.appendChild(el);
+  });
+}
+
+(async () => {
+  try { const c = await (await fetch("/config")).json(); if (c.name) {
+    document.querySelector("header").firstChild.textContent = c.name;
+    $("foot").textContent = c.name + " · voice assistant";
+  } } catch (e) {}
+  loadDocuments();
+})();
+</script>
+</body>
+</html>
