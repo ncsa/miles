@@ -66,10 +66,35 @@ const $ = id => document.getElementById(id);
 const talk = $("talk"), statusEl = $("status"), replyEl = $("reply"),
       youEl = $("you"), stopBtn = $("stop"), docsEl = $("docs");
 
-let listening = false, busy = false, stopped = false;
+let listening = false, busy = false, stopped = false, usingBrowser = false;
 let audioCtx, mediaStream, srcNode, procNode, samples = [], recRate = 48000;
-let curAudio = null;
+let curRec = null;
+// One reusable <audio> element. iOS only lets audio play if it was first started
+// from a user tap, so we "unlock" this element on tap and reuse it for every spoken
+// reply — a new Audio() created mid-pipeline (after STT/ask awaits) is blocked on iPhone.
+const player = new Audio();
+player.playsInline = true;
+let audioUnlocked = false;
+let sttMode = "auto";                        // from /config: auto | browser | server
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 const history = [];                         // [{role, content}] recent turns
+
+// Opt-in on-screen debug log: open the page with ?debug=1 to see the speech lifecycle
+// (helpful on a phone, where there's no console). Does nothing otherwise.
+const DEBUG = /[?&]debug=1/.test(location.search);
+function dbg(m) {
+  if (!DEBUG) return;
+  let d = document.getElementById("dbg");
+  if (!d) {
+    d = document.createElement("div");
+    d.id = "dbg";
+    d.style.cssText = "position:fixed;left:0;right:0;bottom:0;max-height:42%;overflow:auto;" +
+      "background:rgba(0,0,0,.85);color:#4f8;font:11px/1.45 monospace;padding:6px;z-index:9999;white-space:pre-wrap";
+    document.body.appendChild(d);
+  }
+  d.textContent += new Date().toTimeString().slice(0, 8) + "  " + m + "\n";
+  d.scrollTop = d.scrollHeight;
+}
 
 const setStatus = t => statusEl.textContent = t;
 
@@ -77,16 +102,144 @@ const setStatus = t => statusEl.textContent = t;
 const SILENCE_RMS = 0.012, SILENCE_MS = 1100, MAX_MS = 15000, MIN_SPEECH_MS = 300;
 let speechMs = 0, silenceMs = 0, startedAt = 0, lastFrame = 0;
 
-async function startListening() {
+// On iOS (every browser is WebKit/Safari) the Web Speech recognizer goes deaf after
+// the first spoken reply, so we use the record->server STT path there instead.
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+               (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const canRecord = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+
+// Voice needs either the Web Speech API or mic recording + server STT. With server
+// STT working, the record path covers iPhone and Firefox too.
+function sttUnsupported() { return !SR && !canRecord; }
+
+// Which engine to use this turn: "browser" (Web Speech) or "server" (record + STT).
+function pickStt() {
+  if (sttMode === "browser" && SR) return "browser";
+  if (sttMode === "server") return "server";
+  if (IS_IOS) return "server";                 // auto on iOS -> record path
+  return SR ? "browser" : "server";            // desktop prefers instant browser STT
+}
+
+function startListening() {
   if (busy || listening) return;
+  if (sttUnsupported()) { showUnsupported(); return; }
+  const mode = pickStt();
+  dbg("startListening mode=" + mode + " (busy=" + busy + " listening=" + listening + ")");
   stopPlayback();
+  if (mode === "browser") { usingBrowser = true; browserListen(); return; }
+  usingBrowser = false; recordListen();
+}
+
+function showUnsupported() {
+  talk.disabled = true;
+  talk.textContent = "Voice unavailable";
+  setStatus("This browser can't access the microphone. Try Chrome, Edge, Safari, or Brave.");
+}
+
+// Primary path: the browser's built-in speech recognition — instant, no server
+// round-trip. We drive end-of-speech ourselves with a silence timer, because
+// Chrome's own endpointing is unreliable (it often keeps listening after a pause).
+let SILENCE_AFTER_SPEECH = 1200;     // ms of quiet after speech -> stop (config: silence_ms)
+const WAIT_FOR_SPEECH = 7000;        // ms to wait for the user to start
+const MAX_LISTEN = 20000;            // hard cap
+
+async function browserListen() {
+  let finals = "", heard = false, silenceTimer = null, maxTimer = null, hardTimer = null,
+      done = false, started = false, primeStream = null;
+  const stopPrime = () => {
+    if (primeStream) { try { primeStream.getTracks().forEach(t => t.stop()); } catch (e) {} primeStream = null; dbg("mic released"); }
+  };
+  // iOS: after the first turn the recognizer fires onstart but receives no audio,
+  // because playing TTS left the audio session in "playback" mode. Grabbing the mic
+  // flips it back to "record"; we hold the stream for the turn, then release it so
+  // the spoken reply still comes out of the speaker.
+  try { primeStream = await navigator.mediaDevices.getUserMedia({ audio: true }); dbg("mic primed"); }
+  catch (e) { dbg("mic prime failed: " + (e && e.name)); }
+
+  const rec = new SR();
+  rec.lang = "en-US"; rec.interimResults = true; rec.maxAlternatives = 1; rec.continuous = true;
+
+  const clearTimers = () => { clearTimeout(silenceTimer); clearTimeout(maxTimer); clearTimeout(hardTimer); };
+  const armSilence = ms => { clearTimeout(silenceTimer);
+    silenceTimer = setTimeout(() => { dbg("silence -> stop"); try { rec.stop(); } catch (e) {} }, ms); };
+  // Absolute failsafe: if onend never fires (iOS can leave recognition wedged after
+  // the first turn), force the UI back to ready so the button is never stuck.
+  const finish = (msg) => {
+    if (done) return; done = true; clearTimers(); stopPrime();
+    listening = false; curRec = null; talk.classList.remove("listening");
+    try { rec.abort(); } catch (e) {}
+    const text = finals.trim();
+    if (text) { dbg("finish w/ text: " + text); handleTranscript(text); }
+    else if (!busy) { dbg("finish no text: " + msg); reset(msg || "Didn't catch that. Tap to talk."); }
+  };
+
+  rec.onstart = () => {
+    started = true; dbg("onstart");
+    armSilence(WAIT_FOR_SPEECH);
+    maxTimer = setTimeout(() => { dbg("maxlisten -> stop"); try { rec.stop(); } catch (e) {} }, MAX_LISTEN);
+    hardTimer = setTimeout(() => { dbg("HARD failsafe fired (onend never came)"); finish("Stopped listening. Tap to talk."); }, MAX_LISTEN + 2500);
+  };
+  rec.onresult = e => {
+    let f = "";
+    for (let i = 0; i < e.results.length; i++)
+      if (e.results[i].isFinal) f += e.results[i][0].transcript;
+      else heard = true;                       // interim text => they're speaking
+    if (f) { finals = f; heard = true; }
+    dbg("onresult final=" + JSON.stringify(f) + " heard=" + heard);
+    armSilence(SILENCE_AFTER_SPEECH);          // reset the pause timer on any speech
+  };
+  rec.onerror = e => {
+    dbg("onerror: " + e.error);
+    clearTimers(); stopPrime(); done = true; listening = false; curRec = null;
+    talk.classList.remove("listening");
+    if (e.error === "not-allowed" || e.error === "service-not-allowed")
+      reset("Microphone blocked. Allow mic access and try again.");
+    else if (e.error === "no-speech") reset("Didn't catch that. Tap to talk.");
+    else if (e.error !== "aborted") reset("Speech error: " + e.error + ". Tap to talk.");
+  };
+  rec.onend = () => {
+    dbg("onend finals=" + JSON.stringify(finals));
+    if (done) return;                          // onerror already handled it
+    clearTimers(); stopPrime(); listening = false; curRec = null;   // release mic before TTS
+    talk.classList.remove("listening");
+    const text = finals.trim();
+    if (text) handleTranscript(text);
+    else if (!busy) reset("Didn't catch that. Tap to talk.");
+  };
+
+  curRec = rec; listening = true;
+  talk.classList.add("listening"); talk.textContent = "Listening…";
+  setStatus("Listening… (I'll stop when you pause)");
+  dbg("rec.start() calling");
+  try {
+    rec.start();
+    // iOS sometimes accepts start() but never fires onstart (mic/audio session busy).
+    // If that happens, recover the UI instead of sitting on "Listening…" forever.
+    setTimeout(() => {
+      if (started || done) return;
+      dbg("watchdog: onstart never fired");
+      try { rec.abort(); } catch (e) {}
+      stopPrime(); done = true; listening = false; curRec = null;
+      talk.classList.remove("listening");
+      reset("Mic didn't start — tap to try again.");
+    }, 1500);
+  } catch (e) { dbg("start threw: " + e); listening = false; reset("Couldn't start listening."); }
+}
+
+// Fallback path: record audio and send it to the server (Lumen) to transcribe.
+async function recordListen() {
+  if (busy || listening) return;
+  dbg("recordListen: getUserMedia");
   try {
     mediaStream = await navigator.mediaDevices.getUserMedia({ audio: {
       echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
   } catch (e) {
+    dbg("getUserMedia failed: " + (e && e.name));
     setStatus("Microphone blocked. Allow mic access and try again."); return;
   }
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  try { await audioCtx.resume(); } catch (e) {}   // iOS starts contexts suspended
+  dbg("recordListen: ctx " + audioCtx.state + " @" + audioCtx.sampleRate);
   recRate = audioCtx.sampleRate;
   srcNode = audioCtx.createMediaStreamSource(mediaStream);
   procNode = audioCtx.createScriptProcessor(4096, 1, 1);
@@ -117,8 +270,10 @@ async function stopListening() {
   const spoke = speechMs > MIN_SPEECH_MS;
   const wav = encodeWav(samples, recRate);
   try { await audioCtx.close(); } catch (e) {}
+  dbg("stopListening: spoke=" + spoke + " speechMs=" + Math.round(speechMs) + " wav=" + wav.size + "B");
   if (!spoke) { reset("Didn't catch that. Tap to talk."); return; }
-  await handleUtterance(wav);
+  setBusy("Transcribing…");
+  await transcribeServer(wav);
 }
 
 // ---------- WAV encode (downsample to 16 kHz mono PCM16) ----------
@@ -148,15 +303,29 @@ function encodeWav(chunks, rate) {
 }
 
 // ---------- turn pipeline ----------
-async function handleUtterance(wav) {
+async function transcribeServer(wav) {
   setBusy("Transcribing…");
   const fd = new FormData(); fd.append("audio", wav, "utterance.wav");
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), 20000);   // never hang on a stalled STT
   let text = "";
   try {
-    const r = await fetch("/transcribe", { method: "POST", body: fd });
-    text = (await r.json()).text || "";
-  } catch (e) { reset("Couldn't transcribe. Tap to talk."); return; }
+    const r = await fetch("/transcribe", { method: "POST", body: fd, signal: ctrl.signal });
+    const j = await r.json();
+    dbg("transcribe -> " + JSON.stringify(j).slice(0, 120));
+    if (j.error) { reset("Transcription unavailable right now. Tap to talk."); return; }
+    text = j.text || "";
+  } catch (e) {
+    dbg("transcribe fetch failed: " + e.name);
+    reset(e.name === "AbortError" ? "Transcription timed out. Tap to talk."
+                                  : "Couldn't transcribe. Tap to talk.");
+    return;
+  } finally { clearTimeout(to); }
   if (!text) { reset("Didn't catch that. Tap to talk."); return; }
+  handleTranscript(text);
+}
+
+async function handleTranscript(text) {
   youEl.textContent = "“" + text + "”";
   history.push({ role: "user", content: text });
   setBusy("Thinking…");
@@ -169,53 +338,95 @@ async function handleUtterance(wav) {
   const reply = data.reply || "";
   replyEl.textContent = reply;
   if (reply) history.push({ role: "assistant", content: reply });
-  // Build the speech queue: the reply, then any document chunks.
+  // Build the speech queue: the reply (not cached), then any document blocks (cached).
   const queue = [];
-  if (reply) queue.push(reply);
+  if (reply) queue.push({ text: reply, cache: false });
   if (data.document && data.document.chunks) {
     setStatus("Reading " + (data.document.title || "document") + "…");
-    data.document.chunks.forEach(c => queue.push(c));
+    data.document.chunks.forEach(c => queue.push({ text: c, cache: true }));
   }
   await speakQueue(queue);
   reset("Tap to talk.");
 }
 
 // ---------- speech playback ----------
-async function speakQueue(texts) {
+// Play block-by-block like everDraft: synthesize the NEXT block while the current one
+// is playing, so a document starts reading fast instead of waiting for one big clip.
+// An item is { text, cache }. Document blocks set cache:true (server caches them to
+// disk); one-off chat replies set cache:false.
+function fetchClip(item) {
+  return fetch("/speak", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: item.text, cache: !!item.cache }) })
+    .then(r => (r.ok && r.status !== 204) ? r.blob() : null)
+    .catch(() => null);
+}
+
+async function speakQueue(items) {
   stopped = false;
-  if (texts.length) { stopBtn.classList.add("show"); talk.classList.add("busy"); talk.textContent = "Speaking…"; }
-  for (const t of texts) {
-    if (stopped || !t.trim()) continue;
+  items = items.map(t => typeof t === "string" ? { text: t, cache: false } : t)
+               .filter(it => it && it.text && it.text.trim());
+  if (items.length) { stopBtn.classList.add("show"); talk.classList.add("busy"); talk.textContent = "Speaking…"; }
+  let pending = items.length ? fetchClip(items[0]) : null;      // prefetch the first block
+  for (let i = 0; i < items.length; i++) {
+    const blob = await pending;
+    if (stopped) break;
+    pending = (i + 1 < items.length) ? fetchClip(items[i + 1]) : null;   // prefetch next while playing
+    if (!blob) continue;                                        // empty/failed block: skip
     setStatus("Speaking…");
-    try {
-      const r = await fetch("/speak", { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: t }) });
-      if (r.status === 204 || !r.ok) continue;
-      const url = URL.createObjectURL(await r.blob());
-      await playUrl(url);
-      URL.revokeObjectURL(url);
-    } catch (e) { /* skip a failed chunk */ }
+    const url = URL.createObjectURL(blob);
+    await playUrl(url);
+    URL.revokeObjectURL(url);
     if (stopped) break;
   }
   stopBtn.classList.remove("show");
+  // Release the audio session as soon as Miles stops talking, so listening can resume.
+  try { player.pause(); player.removeAttribute("src"); player.load(); } catch (e) {}
+}
+
+// Prime the audio element inside a user gesture so iOS will let us play later.
+function unlockAudio() {
+  if (audioUnlocked) return;
+  audioUnlocked = true;
+  try {
+    player.src = silentWavUrl();
+    const p = player.play();
+    if (p) p.then(() => { player.pause(); player.currentTime = 0; }).catch(() => {});
+  } catch (e) {}
+}
+
+// A tiny silent WAV built at runtime (no external asset) — only used to unlock audio.
+function silentWavUrl() {
+  const n = 60, v = new DataView(new ArrayBuffer(n));
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, "RIFF"); v.setUint32(4, n - 8, true); w(8, "WAVE");
+  w(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 8000, true); v.setUint32(28, 8000, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true);
+  w(36, "data"); v.setUint32(40, n - 44, true);
+  for (let i = 44; i < n; i++) v.setUint8(i, 128);          // 8-bit PCM silence
+  return URL.createObjectURL(new Blob([v.buffer], { type: "audio/wav" }));
 }
 
 function playUrl(url) {
   return new Promise(res => {
-    curAudio = new Audio(url);
-    curAudio.onended = curAudio.onerror = () => { curAudio = null; res(); };
-    curAudio.play().catch(() => res());
+    player.onended = player.onerror = () => res();
+    try { player.pause(); } catch (e) {}
+    player.src = url;
+    player.currentTime = 0;
+    player.play().catch(() => res());
   });
 }
 
 function stopPlayback() {
   stopped = true;
-  if (curAudio) { try { curAudio.pause(); } catch (e) {} curAudio = null; }
+  // Fully release the element, not just pause: on iOS a held <audio> keeps the audio
+  // session in playback mode and the next speech-recognition start silently fails.
+  try { player.pause(); player.removeAttribute("src"); player.load(); } catch (e) {}
   stopBtn.classList.remove("show");
 }
 
 // ---------- read a document by tap ----------
 async function readDocument(name, title) {
+  unlockAudio();                             // tapped a document => unlock iOS audio
   stopPlayback(); setBusy("Loading " + title + "…");
   let data;
   try {
@@ -226,7 +437,8 @@ async function readDocument(name, title) {
   if (!data.chunks) { reset("Couldn't read that document."); return; }
   youEl.textContent = ""; replyEl.textContent = "Reading " + (data.title || title) + ".";
   busyUI("Reading " + (data.title || title) + "…");
-  await speakQueue([ "Reading " + (data.title || title) + ".", ...data.chunks ]);
+  await speakQueue([ { text: "Reading " + (data.title || title) + ".", cache: false },
+                     ...data.chunks.map(c => ({ text: c, cache: true })) ]);
   reset("Tap to talk.");
 }
 
@@ -237,7 +449,12 @@ function busyUI(msg) { busy = true; talk.classList.add("busy"); talk.textContent
 function reset(msg) { busy = false; listening = false; talk.classList.remove("busy", "listening");
   talk.textContent = "Tap to talk"; setStatus(msg || "Tap the button and speak."); }
 
-talk.onclick = () => { if (busy) return; if (listening) stopListening(); else startListening(); };
+talk.onclick = () => {
+  unlockAudio();                             // runs inside the tap gesture (iOS audio unlock)
+  if (busy) return;
+  if (listening) { if (usingBrowser && curRec) curRec.stop(); else stopListening(); return; }
+  startListening();
+};
 stopBtn.onclick = () => { stopPlayback(); reset("Stopped. Tap to talk."); };
 
 // ---------- documents list ----------
@@ -257,10 +474,18 @@ async function loadDocuments() {
 }
 
 (async () => {
-  try { const c = await (await fetch("/config")).json(); if (c.name) {
-    document.querySelector("header").firstChild.textContent = c.name;
-    $("foot").textContent = c.name + " · voice assistant";
-  } } catch (e) {}
+  try {
+    const c = await (await fetch("/config")).json();
+    if (c.name) {
+      document.querySelector("header").firstChild.textContent = c.name;
+      $("foot").textContent = c.name + " · voice assistant";
+    }
+    if (c.stt) sttMode = c.stt;
+    if (Number(c.silence_ms) > 0) SILENCE_AFTER_SPEECH = Number(c.silence_ms);
+  } catch (e) {}
+  // Firefox/Safari can't do speech recognition; in auto mode there's no working
+  // path, so flag it up front and disable the button rather than hang on tap.
+  if (sttUnsupported()) showUnsupported();
   loadDocuments();
 })();
 </script>

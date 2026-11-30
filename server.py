@@ -18,13 +18,17 @@ MILES_HOST / MILES_PORT / MILES_HTTP.
 import io
 import os
 import re
+import csv
 import ssl
 import sys
+import hmac
 import json
 import difflib
+import hashlib
 
 import yaml
 from flask import Flask, Response, jsonify, request, send_file, send_from_directory
+from werkzeug.security import check_password_hash
 from openai import OpenAI
 
 import lumen                       # NCSA Lumen gateway: base URL + API key
@@ -32,6 +36,7 @@ import lumen                       # NCSA Lumen gateway: base URL + API key
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
 DOCS_DIR = os.path.join(HERE, "documents")
+USERS_FILE = os.environ.get("MILES_USERS", os.path.join(HERE, "users.csv"))
 
 # --- config ----------------------------------------------------------------
 def _load_config():
@@ -47,10 +52,35 @@ CONFIG = _load_config()
 NAME = CONFIG.get("name", "Miles")
 CHAT_MODEL = os.environ.get("MILES_CHAT_MODEL", CONFIG.get("chat_model", "glm-5.3"))
 SPEECH_MODEL = CONFIG.get("speech_model", "granite-speech-4.1-2b-plus")
+# STT engine the browser should use: "auto" (browser Web Speech API when available,
+# else the server/Lumen endpoint), "browser" (force Web Speech), "server" (force
+# Lumen). Browser STT is instant and on-device-ish but, in Chrome, sends audio to
+# Google; "server" keeps audio within Lumen/NCSA (when that speech model is up).
+STT_MODE = CONFIG.get("stt", "auto")
+# Fail fast if the speech endpoint stalls, so the UI never hangs on it.
+STT_TIMEOUT = int(CONFIG.get("stt_timeout", 20))
+# Backend for the server/record STT path (used for recorded audio, e.g. from iPhone,
+# where the browser's own recognition is unreliable): "elevenlabs" = ElevenLabs Scribe
+# (reliable; uses the ElevenLabs key), "lumen" = NCSA granite-speech (keeps audio in
+# NCSA, but currently prone to stalling).
+STT_BACKEND = str(CONFIG.get("stt_backend", "elevenlabs")).strip().lower()
+EL_STT_MODEL = CONFIG.get("stt_el_model", "scribe_v1")
+# Milliseconds of quiet after you stop speaking before browser STT ends the turn.
+SILENCE_MS = int(CONFIG.get("silence_ms", 1200))
+# Where Miles listens: "local" = 127.0.0.1 only (this machine); "lan" = 0.0.0.0
+# (reachable from phones/other devices on your Wi-Fi). MILES_HOST overrides either.
+NETWORK = str(CONFIG.get("network", "local")).strip().lower()
+HOST_DEFAULT = "0.0.0.0" if NETWORK in ("lan", "network", "all", "0.0.0.0") else "127.0.0.1"
+PORT_DEFAULT = int(CONFIG.get("port", 5005))
 _VOICE = CONFIG.get("voice") or {}
 EL_VOICE_ID = _VOICE.get("id", "sJOXQXNK4fB4gu5vBL8z")
 EL_MODEL = _VOICE.get("model", "eleven_multilingual_v2")
 EL_OUTPUT_FORMAT = _VOICE.get("output_format", "mp3_44100_128")
+# Cache synthesized document-read clips so re-reading a document doesn't re-synthesize
+# (and re-bill) every block. Keyed by voice+model+format+text; capped LRU. Only used
+# for document blocks (the client sets cache=true), not one-off chat replies.
+AUDIO_CACHE_DIR = os.path.join(HERE, ".audio_cache")
+AUDIO_CACHE_MAX = int(CONFIG.get("audio_cache_max", 400))   # keep most-recent N clips
 # Read-aloud chunk size (characters). TTS is requested per chunk so playback can
 # start quickly and be stopped between chunks.
 CHUNK_CHARS = int(CONFIG.get("chunk_chars", 900))
@@ -117,10 +147,11 @@ def extract_text(path):
     ext = os.path.splitext(path)[1].lower()
     if ext == ".pdf":
         from pypdf import PdfReader
-        return "\n".join((p.extract_text() or "") for p in PdfReader(path).pages)
+        return "\n\n".join((p.extract_text() or "") for p in PdfReader(path).pages)
     if ext == ".docx":
         import docx
-        return "\n".join(p.text for p in docx.Document(path).paragraphs)
+        # Blank line between paragraphs so each becomes its own spoken block.
+        return "\n\n".join(p.text for p in docx.Document(path).paragraphs)
     with open(path, encoding="utf-8", errors="replace") as f:
         return f.read()
 
@@ -143,29 +174,75 @@ def match_document(query):
     return stems[near[0]] if near else None
 
 
+# Read a document one block at a time — like everDraft: each paragraph, heading, list
+# item, or blockquote is its own spoken block (so playback starts fast and you can stop
+# between blocks). Markdown markers are stripped for speech; oversized blocks are split
+# on sentence boundaries.
+_MD_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
+_MD_LISTITEM = re.compile(r"^\s*([-*+]|\d+[.)])\s+")
+_MD_QUOTE = re.compile(r"^\s{0,3}>\s?")
+
+
+def _speakable(line):
+    """Strip leading markdown markers (#, bullet, >) from a line for speech."""
+    line = _MD_HEADING.sub("", line)
+    line = _MD_LISTITEM.sub("", line)
+    line = _MD_QUOTE.sub("", line)
+    return line.strip()
+
+
+def _cap(block, size):
+    """Split one block into <=size pieces on sentence boundaries (for long paragraphs)."""
+    out, block = [], block.strip()
+    while len(block) > size:
+        cut = block.rfind(". ", 0, size)
+        cut = cut + 1 if cut > size // 2 else size
+        out.append(block[:cut].strip())
+        block = block[cut:].strip()
+    if block:
+        out.append(block)
+    return out
+
+
 def chunk_text(text, size=CHUNK_CHARS):
-    """Split text into speakable chunks on paragraph/sentence boundaries."""
-    text = re.sub(r"[ \t]+", " ", (text or "").strip())
+    """Split a document into speakable blocks, one per paragraph / heading / list item /
+    blockquote — mirroring everDraft's block-by-block reading."""
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
         return []
-    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-    chunks, buf = [], ""
-    for p in paras:
-        if len(buf) + len(p) + 2 <= size:
-            buf = (buf + "\n\n" + p) if buf else p
+    blocks = []
+    for para in re.split(r"\n\s*\n", text):              # blank-line separated paragraphs
+        lines = [ln for ln in para.split("\n") if ln.strip()]
+        if not lines:
             continue
-        if buf:
-            chunks.append(buf)
-            buf = ""
-        while len(p) > size:                         # a single huge paragraph
-            cut = p.rfind(". ", 0, size)
-            cut = cut + 1 if cut > size // 2 else size
-            chunks.append(p[:cut].strip())
-            p = p[cut:].strip()
-        buf = p
-    if buf:
-        chunks.append(buf)
-    return chunks
+        if any(_MD_LISTITEM.match(ln) for ln in lines):  # list -> one block per item
+            cur = ""
+            for ln in lines:
+                if _MD_LISTITEM.match(ln):
+                    if cur:
+                        blocks.append(cur)
+                    cur = _speakable(ln)
+                else:                                    # continuation of the current item
+                    cur = (cur + " " + _speakable(ln)).strip()
+            if cur:
+                blocks.append(cur)
+        else:                                            # headings on their own; else a paragraph
+            cur = ""
+            for ln in lines:
+                if _MD_HEADING.match(ln):
+                    if cur:
+                        blocks.append(cur.strip())
+                        cur = ""
+                    blocks.append(_speakable(ln))
+                else:
+                    cur = (cur + " " + _speakable(ln)).strip()
+            if cur:
+                blocks.append(cur.strip())
+    out = []
+    for b in blocks:
+        if b:
+            out.extend(_cap(b, size))
+    return out
 
 
 # --- TTS text cleanup (from docent) ----------------------------------------
@@ -211,30 +288,89 @@ def _action_instruction():
 app = Flask(__name__)
 
 
+# --- optional HTTP Basic Auth (open when there is no users.csv) -------------
+# Same scheme as docent / everDraft: drop a users.csv (username,password per line)
+# beside this file to require a login. Important for a public fleet deployment —
+# otherwise anyone can drive the assistant and burn Lumen / ElevenLabs credits.
+def load_users(path):
+    users = {}
+    if os.path.isfile(path):                             # isfile: a stray dir-mount reads as "no users"
+        with open(path, newline="", encoding="utf-8") as f:
+            for row in csv.reader(f):
+                if len(row) >= 2 and row[0].strip():
+                    users[row[0].strip()] = row[1].strip()
+    return users
+
+
+USERS = load_users(USERS_FILE)
+
+
+def _password_ok(username, password):
+    stored = USERS.get(username)
+    if stored is None or password is None:
+        return False
+    if stored.startswith(("pbkdf2:", "scrypt:", "argon2")):
+        return check_password_hash(stored, password)
+    return hmac.compare_digest(stored, password)
+
+
+@app.before_request
+def _require_auth():
+    if not USERS:                                        # no users.csv -> open
+        return None
+    auth = request.authorization
+    if not auth or not _password_ok(auth.username, auth.password):
+        return Response("Authentication required.", 401,
+                        {"WWW-Authenticate": 'Basic realm="Miles"'})
+    return None
+
+
 # --- routes ----------------------------------------------------------------
 @app.route("/")
 def index():
-    return send_from_directory(WEB, "index.html")
+    # no-store so phones always load the latest UI (avoids stale cached JS during dev).
+    resp = send_from_directory(WEB, "index.html")
+    resp.headers["Cache-Control"] = "no-store, max-age=0"
+    return resp
 
 
 @app.route("/config")
 def config():
-    return jsonify({"name": NAME})
+    return jsonify({"name": NAME, "stt": STT_MODE, "silence_ms": SILENCE_MS})
+
+
+def _stt_elevenlabs(data):
+    """Transcribe WAV bytes with ElevenLabs Scribe. Returns the transcript text."""
+    import io
+    bio = io.BytesIO(data)
+    bio.name = "utterance.wav"                         # SDK infers format from the name
+    resp = elevenlabs().speech_to_text.convert(model_id=EL_STT_MODEL, file=bio)
+    return (getattr(resp, "text", "") or "").strip()
+
+
+def _stt_lumen(data):
+    """Transcribe WAV bytes with the NCSA Lumen speech model. Fails fast (no retries,
+    bounded timeout) so a stalled endpoint returns instead of hanging."""
+    resp = llm().with_options(max_retries=0, timeout=STT_TIMEOUT) \
+        .audio.transcriptions.create(
+            model=SPEECH_MODEL, file=("utterance.wav", data, "audio/wav"))
+    return (resp.text or "").strip()
 
 
 @app.route("/transcribe", methods=["POST"])
 def transcribe():
-    """WAV blob from the browser -> transcript (Lumen speech model)."""
+    """Recorded audio from the browser -> transcript. Used by the record path (iPhone,
+    Firefox, or stt: server). Backend is chosen by STT_BACKEND; on any failure it
+    returns an error instead of hanging the caller."""
     if "audio" not in request.files:
         return jsonify({"error": "no audio"}), 400
     data = request.files["audio"].read()
     try:
-        resp = llm().audio.transcriptions.create(
-            model=SPEECH_MODEL, file=("utterance.wav", data, "audio/wav"))
-    except Exception as e:                            # noqa: BLE001
-        print(f"transcribe failed: {e}", flush=True)
+        text = _stt_lumen(data) if STT_BACKEND == "lumen" else _stt_elevenlabs(data)
+    except Exception as e:                             # noqa: BLE001
+        print(f"transcribe failed ({STT_BACKEND}): {e}", flush=True)
         return jsonify({"text": "", "error": "transcription unavailable"})
-    return jsonify({"text": (resp.text or "").strip()})
+    return jsonify({"text": text})
 
 
 @app.route("/documents")
@@ -300,20 +436,60 @@ def ask():
     return jsonify(result)
 
 
+def _clip_path(text):
+    """Cache path for a clip, keyed by voice + model + format + text (like everDraft)."""
+    key = "\n".join([EL_VOICE_ID, EL_MODEL, EL_OUTPUT_FORMAT, text])
+    return os.path.join(AUDIO_CACHE_DIR, hashlib.sha1(key.encode("utf-8")).hexdigest()[:20] + ".mp3")
+
+
+def _trim_cache():
+    """Keep only the most-recently-used AUDIO_CACHE_MAX clips."""
+    try:
+        files = [os.path.join(AUDIO_CACHE_DIR, f)
+                 for f in os.listdir(AUDIO_CACHE_DIR) if f.endswith(".mp3")]
+    except FileNotFoundError:
+        return
+    if len(files) <= AUDIO_CACHE_MAX:
+        return
+    files.sort(key=lambda p: os.path.getmtime(p))        # oldest first
+    for p in files[:len(files) - AUDIO_CACHE_MAX]:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
 @app.route("/speak", methods=["POST"])
 def speak():
-    """Synthesize text to MP3 via ElevenLabs."""
-    text = tts_clean((request.json or {}).get("text", ""))
+    """Synthesize text to MP3 via ElevenLabs. Document blocks (cache=true) are cached to
+    disk so re-reading a document replays instantly without re-synthesizing; one-off
+    chat replies are not cached."""
+    body = request.json or {}
+    text = tts_clean(body.get("text", ""))
     if not text:
         return Response(status=204)
+    cache_path = _clip_path(text) if body.get("cache") else None
+    if cache_path and os.path.exists(cache_path):
+        os.utime(cache_path, None)                       # touch -> most-recently-used
+        return send_file(cache_path, mimetype="audio/mpeg")
     try:
-        audio = elevenlabs().text_to_speech.convert(
+        audio = b"".join(elevenlabs().text_to_speech.convert(
             voice_id=EL_VOICE_ID, text=text, model_id=EL_MODEL,
-            output_format=EL_OUTPUT_FORMAT)
+            output_format=EL_OUTPUT_FORMAT))
     except Exception as e:                            # noqa: BLE001
         print(f"speak failed: {e}", flush=True)
         return jsonify({"error": "speech unavailable"}), 503
-    return send_file(io.BytesIO(b"".join(audio)), mimetype="audio/mpeg")
+    if cache_path and audio:
+        try:
+            os.makedirs(AUDIO_CACHE_DIR, exist_ok=True)
+            tmp = cache_path + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(audio)
+            os.replace(tmp, cache_path)
+            _trim_cache()
+        except OSError as e:                          # noqa: BLE001
+            print(f"audio cache write failed: {e}", flush=True)
+    return send_file(io.BytesIO(audio), mimetype="audio/mpeg")
 
 
 def _ssl_context():
@@ -346,15 +522,39 @@ def _ssl_context():
     return ctx
 
 
+def _lan_ip():
+    """Best-effort primary LAN IP (no traffic actually sent)."""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
 def main():
-    host = os.environ.get("MILES_HOST", "127.0.0.1")
-    port = int(os.environ.get("MILES_PORT", "5005"))
+    host = os.environ.get("MILES_HOST", HOST_DEFAULT)
+    port = int(os.environ.get("MILES_PORT", str(PORT_DEFAULT)))
+    scheme = "http" if os.environ.get("MILES_HTTP") else "https"
     os.makedirs(DOCS_DIR, exist_ok=True)
-    if os.environ.get("MILES_HTTP"):
-        print(f"{NAME}: http://{host}:{port}")
+
+    print(f"{NAME}: {scheme}://{host}:{port}"
+          + ("" if scheme == "http" else "  (self-signed cert; accept the warning)"))
+    # When bound to all interfaces, show the address a phone on the same Wi-Fi uses.
+    if host in ("0.0.0.0", "::"):
+        ip = _lan_ip()
+        if ip:
+            print(f"{NAME}: on your network at {scheme}://{ip}:{port}")
+        if scheme == "https":
+            print(f"{NAME}: phones need to trust the cert for mic access "
+                  f"(install it, or serve behind a real HTTPS hostname).")
+
+    if scheme == "http":
         app.run(host=host, port=port, threaded=True)
     else:
-        print(f"{NAME}: https://{host}:{port}  (self-signed cert; accept the warning)")
         app.run(host=host, port=port, threaded=True, ssl_context=_ssl_context())
 
 

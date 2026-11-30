@@ -1,5 +1,6 @@
 # Miles runtime dependencies
 Flask>=3.0            # web server (server.py)
+Werkzeug>=3.0        # ships with Flask; imported directly for optional Basic-auth hashes
 PyYAML>=6.0          # config.yaml
 openai>=1.40         # Lumen gateway: chat + speech-to-text
 elevenlabs>=1.0      # text-to-speech (spoken replies)

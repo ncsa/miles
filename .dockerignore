@@ -1,0 +1,20 @@
+# Keep secrets/credentials out of the image (forwarded via env / mounted at runtime).
+*_key.txt
+users.csv
+
+# Self-signed TLS cert/key (not used behind Traefik; key.pem is a private key).
+cert.pem
+key.pem
+
+# User documents + cached audio are working data — mounted/created at runtime.
+documents/
+.audio_cache/
+
+# Dev cruft
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.git/
+.gitignore
+.DS_Store

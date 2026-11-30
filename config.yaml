@@ -4,7 +4,32 @@ name: Miles
 
 # NCSA Lumen models (same gateway docent uses).
 chat_model: glm-5.3                        # text chat (override: MILES_CHAT_MODEL)
-speech_model: granite-speech-4.1-2b-plus   # speech-to-text
+speech_model: granite-speech-4.1-2b-plus   # speech-to-text (server/Lumen path)
+
+# Speech-to-text engine (how your voice becomes text):
+#   auto    - best per device: browser recognition on desktop Chrome/Edge (instant),
+#             and the record->server path on iPhone/iPad (Safari's own recognizer goes
+#             deaf after the first spoken reply) and on browsers without recognition
+#   browser - always use the browser's recognition (Chrome sends audio to Google)
+#   server  - always record and transcribe server-side (see stt_backend)
+stt: auto
+stt_timeout: 20                            # seconds before the server STT call gives up
+# Backend for the record->server path (iPhone, Firefox, or stt: server):
+#   elevenlabs - ElevenLabs Scribe, reliable (uses the ElevenLabs key)
+#   lumen      - NCSA granite-speech, keeps audio in NCSA but currently prone to stalling
+stt_backend: elevenlabs
+stt_el_model: scribe_v1                     # ElevenLabs STT model id
+silence_ms: 1200                           # quiet after you stop talking before Miles responds
+                                           #   (browser STT; lower = snappier, higher = fewer cut-offs)
+
+# Where Miles listens on the network:
+#   local - 127.0.0.1 only; reachable just from this machine (default, most private)
+#   lan   - 0.0.0.0; reachable from your phone/other devices on the same Wi-Fi
+#           (then open https://<this-machine-ip>:<port> on the phone; the mic needs
+#            a trusted cert, so install Miles's cert or serve behind a real hostname)
+# MILES_HOST / MILES_PORT env vars override these.
+network: lan
+port: 5005
 
 # ElevenLabs voice for spoken replies.
 voice:
@@ -13,8 +38,9 @@ voice:
   model: eleven_v4_turbo
   output_format: mp3_44100_128
 
-# How many characters per spoken chunk when reading a document aloud (so playback
-# starts quickly and can be stopped between chunks).
+# Documents are read block-by-block (each paragraph, heading, or list item is its own
+# spoken block, like everDraft). This is the max characters per block; a longer
+# paragraph is split on sentence boundaries. Raise it to keep long paragraphs whole.
 chunk_chars: 900
 
 # Miles's persona / behavior. Tuned for hands-free use: short, spoken, no formatting.

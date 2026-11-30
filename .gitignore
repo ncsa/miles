@@ -2,6 +2,7 @@
 *_key.txt
 cert.pem
 key.pem
+users.csv
 
 # User documents (your own files) — keep the sample, ignore the rest
 documents/*
@@ -15,3 +16,6 @@ venv/
 
 # OS
 .DS_Store
+
+# cached read-aloud clips
+.audio_cache/
