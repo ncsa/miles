@@ -659,7 +659,11 @@ def document_upload():
     name = secure_filename(f.filename) or ("document" + ext)
     if not name.lower().endswith(ext):                   # secure_filename may drop the ext
         name += ext
-    final = _save_doc_bytes(name, f.read())
+    try:
+        final = _save_doc_bytes(name, f.read())
+    except OSError as e:                                  # e.g. library mounted read-only
+        print(f"upload save failed: {e}", flush=True)
+        return jsonify({"error": "couldn't save (is the library writable?)"}), 500
     return jsonify({"name": final, "title": os.path.splitext(final)[0].replace("_", " ")})
 
 
@@ -756,7 +760,11 @@ def document_add_url():
     name = (secure_filename(title) or "page")
     if not name.lower().endswith(kind):
         name += kind
-    final = _save_doc_bytes(name, data)
+    try:
+        final = _save_doc_bytes(name, data)
+    except OSError as e:                                  # e.g. library mounted read-only
+        print(f"add_url save failed: {e}", flush=True)
+        return jsonify({"error": "couldn't save (is the library writable?)"}), 500
     _set_source(final, url)
     return jsonify({"name": final, "title": os.path.splitext(final)[0].replace("_", " "), "source": url})
 
