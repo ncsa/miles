@@ -19,3 +19,6 @@ venv/
 
 # cached read-aloud clips
 .audio_cache/
+
+# voice notes taken while reading (your own data)
+notes/

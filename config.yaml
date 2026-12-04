@@ -31,10 +31,21 @@ silence_ms: 1200                           # quiet after you stop talking before
 network: lan
 port: 5005
 
+# HTTPS. On by default — browsers only allow the microphone on a secure context
+# (https, or plain localhost). The self-signed cert is generated on first run and now
+# covers localhost, this machine's hostname (+ .local), and your current LAN IP, so a
+# phone opening https://<this-machine-ip>:<port> gets a warning it can accept (not a
+# hard failure). Set https: false (or the MILES_HTTP env var) to serve plain http.
+# To use a real cert instead of the self-signed one, point these at your PEM files:
+https: true
+# ssl_cert: /path/to/fullchain.pem
+# ssl_key:  /path/to/privkey.pem
+
 # ElevenLabs voice for spoken replies.
 voice:
   #id: sJOXQXNK4fB4gu5vBL8z
-  id: 4hXaJIKCqezpinwBOiK1
+  #id: 4hXaJIKCqezpinwBOiK1
+  id: vWUeaeZbpq8PpZz7PfEF
   model: eleven_v4_turbo
   output_format: mp3_44100_128
 

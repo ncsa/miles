@@ -30,20 +30,58 @@
   #status { color:var(--muted); font-size:.95rem; min-height:1.3em; }
   #reply { max-width:640px; font-size:1.15rem; line-height:1.5; min-height:1.4em; }
   #you { color:var(--muted); font-size:.95rem; max-width:640px; min-height:1.2em; }
+  .readctl { display:flex; gap:10px; align-items:center; }
   #stop { display:none; border:1px solid var(--line); background:var(--panel); color:var(--ink);
           font:inherit; font-size:1rem; padding:11px 22px; border-radius:11px; cursor:pointer; }
   #stop.show { display:inline-block; }
+  /* While reading, the big button is the Note trigger — green and tappable. */
+  #talk.reading { background:radial-gradient(circle at 50% 38%, #34c76a, #1f8a4c);
+          box-shadow:0 10px 40px #1f8a4c55; cursor:pointer; }
   .docs { width:100%; max-width:640px; margin-top:6px; }
+  .docshead { display:flex; align-items:center; justify-content:space-between; margin:0 0 8px; }
   .docs h2 { font-size:.8rem; text-transform:uppercase; letter-spacing:.08em;
-             color:var(--muted); font-weight:700; margin:0 0 8px; text-align:left; }
-  .docgrid { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:10px; }
+             color:var(--muted); font-weight:700; margin:0; text-align:left; }
+  .docbtns { display:flex; gap:8px; }
+  .addbtn { background:var(--panel); border:1px solid var(--line); color:var(--ink);
+            border-radius:10px; padding:6px 12px; font-size:.85rem; cursor:pointer; }
+  .addbtn:active { border-color:var(--accent); }
+  .docgrid { display:grid; grid-template-columns:repeat(auto-fill,minmax(200px,1fr)); gap:10px; }
   .doc { background:var(--panel); border:1px solid var(--line); border-radius:12px;
          padding:14px 14px; cursor:pointer; text-align:left; font-size:1rem; color:var(--ink);
-         display:flex; align-items:center; gap:10px; }
+         display:flex; align-items:flex-start; gap:10px; }
   .doc:active { border-color:var(--accent); }
-  .doc .ic { font-size:1.2rem; }
+  .doc .ic { font-size:1.2rem; line-height:1.3; }
+  .doc .meta { flex:1; min-width:0; display:flex; flex-direction:column; gap:3px; }
+  .doc .name { min-width:0; overflow:hidden; overflow-wrap:anywhere; line-height:1.3;
+               display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
+  .doc .sub { font-size:.72rem; color:var(--muted); text-decoration:none;
+              overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; }
+  .doc .sub:hover { color:var(--accent); text-decoration:underline; }
+  .doc .nm { color:var(--muted); font-size:1rem; padding:2px 6px; border-radius:8px; opacity:.55; }
+  .doc .nm.on { opacity:1; }
+  .doc .nt { font-size:1rem; padding:2px 6px; border-radius:8px; }
+  .doc .del { color:var(--muted); font-size:1rem; padding:2px 8px; border-radius:8px; }
+  .doc .del:active { color:var(--listen); }
   .docs .empty { color:var(--muted); font-size:.9rem; text-align:left; }
   footer { color:var(--muted); font-size:.75rem; text-align:center; padding:10px; }
+  .modal { display:none; position:fixed; inset:0; background:rgba(0,0,0,.6); z-index:1000;
+           align-items:center; justify-content:center; padding:18px; }
+  .modal.show { display:flex; }
+  .sheet { background:var(--panel); border:1px solid var(--line); border-radius:16px;
+           width:100%; max-width:560px; max-height:82vh; display:flex; flex-direction:column; }
+  .sheethead { display:flex; align-items:center; justify-content:space-between; gap:10px;
+               padding:14px 16px; border-bottom:1px solid var(--line); font-weight:600; }
+  .sheethead .x { background:none; border:none; color:var(--muted); font-size:1.1rem; cursor:pointer; }
+  .notesbody { margin:0; padding:16px; overflow:auto; white-space:pre-wrap; word-break:break-word;
+               font:inherit; font-size:.95rem; line-height:1.5; color:var(--ink); flex:1; }
+  .sheetbtns { display:flex; gap:10px; padding:12px 16px; border-top:1px solid var(--line); }
+  .sheetbtns .addbtn { text-decoration:none; }
+  .vsheet { max-width:760px; }
+  .videowrap { position:relative; width:100%; padding-top:56.25%; background:#000;
+               border-bottom-left-radius:16px; border-bottom-right-radius:16px; overflow:hidden; }
+  .videowrap iframe, .videowrap video { position:absolute; inset:0; width:100%; height:100%;
+               border:0; background:#000; }
+  .doc .thumb { width:48px; height:36px; object-fit:cover; border-radius:6px; flex:none; background:#000; }
 </style>
 </head>
 <body>
@@ -53,12 +91,43 @@
   <div id="status">Tap the button and speak.</div>
   <div id="you"></div>
   <div id="reply"></div>
-  <button id="stop">■ Stop</button>
+  <div class="readctl">
+    <button id="stop">■ Stop</button>
+  </div>
   <div class="docs">
-    <h2>Documents</h2>
+    <div class="docshead">
+      <h2>Documents</h2>
+      <div class="docbtns">
+        <button id="addurl" class="addbtn" type="button">🔗 URL</button>
+        <button id="adddoc" class="addbtn" type="button">＋ File</button>
+      </div>
+    </div>
+    <input id="fileinput" type="file" accept=".txt,.md,.markdown,.pdf,.docx" hidden>
     <div class="docgrid" id="docs"></div>
   </div>
 </main>
+<div id="notesModal" class="modal">
+  <div class="sheet">
+    <div class="sheethead"><span id="notesTitle">Notes</span>
+      <button id="notesClose" class="x" title="Close">✕</button></div>
+    <pre id="notesBody" class="notesbody"></pre>
+    <div class="sheetbtns">
+      <button id="notesRead" class="addbtn" type="button">🔊 Read aloud</button>
+      <a id="notesDownload" class="addbtn" download>⬇ Download</a>
+    </div>
+  </div>
+</div>
+<div id="videoModal" class="modal">
+  <div class="sheet vsheet">
+    <div class="sheethead"><span id="videoTitle">Video</span>
+      <button id="videoClose" class="x" title="Close">✕</button></div>
+    <div class="videowrap">
+      <iframe id="videoFrame" allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+              allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
+      <video id="videoEl" controls playsinline preload="metadata" style="display:none"></video>
+    </div>
+  </div>
+</div>
 <footer id="foot">Miles · voice assistant</footer>
 
 <script>
@@ -67,6 +136,13 @@ const talk = $("talk"), statusEl = $("status"), replyEl = $("reply"),
       youEl = $("you"), stopBtn = $("stop"), docsEl = $("docs");
 
 let listening = false, busy = false, stopped = false, usingBrowser = false;
+// ---- note-taking while reading a document ----
+let capture = null;              // when set, a transcript goes here (a note) instead of to /ask
+let reading = false;             // a document read loop is active (enables the Note button)
+let curDoc = null, curBlockIndex = -1, curBlockText = "";   // what we're reading, for tagging notes
+let notePending = false;         // user tapped Note; handle it at the next gap
+let inNote = false;              // a note flow (cue + listen) is running right now
+let curPlayResolve = null;       // resolve of the in-flight clip, so Note/Stop can cut it short
 let audioCtx, mediaStream, srcNode, procNode, samples = [], recRate = 48000;
 let curRec = null;
 // One reusable <audio> element. iOS only lets audio play if it was first started
@@ -97,6 +173,16 @@ function dbg(m) {
 }
 
 const setStatus = t => statusEl.textContent = t;
+
+// If we're capturing a note, hand the transcript to the waiting note flow instead of
+// sending it to /ask. Returns true when it consumed the result. When not capturing it
+// returns false, so the normal turn path below is completely unchanged.
+function deliverCapture(text) {
+  if (!capture) return false;
+  const cb = capture; capture = null;
+  cb((text || "").trim());
+  return true;
+}
 
 // ---------- recording with silence auto-stop ----------
 const SILENCE_RMS = 0.012, SILENCE_MS = 1100, MAX_MS = 15000, MIN_SPEECH_MS = 300;
@@ -169,6 +255,7 @@ async function browserListen() {
     listening = false; curRec = null; talk.classList.remove("listening");
     try { rec.abort(); } catch (e) {}
     const text = finals.trim();
+    if (deliverCapture(text)) { dbg("finish -> note: " + text); return; }
     if (text) { dbg("finish w/ text: " + text); handleTranscript(text); }
     else if (!busy) { dbg("finish no text: " + msg); reset(msg || "Didn't catch that. Tap to talk."); }
   };
@@ -192,6 +279,7 @@ async function browserListen() {
     dbg("onerror: " + e.error);
     clearTimers(); stopPrime(); done = true; listening = false; curRec = null;
     talk.classList.remove("listening");
+    if (deliverCapture("")) return;            // capturing a note: just resolve empty
     if (e.error === "not-allowed" || e.error === "service-not-allowed")
       reset("Microphone blocked. Allow mic access and try again.");
     else if (e.error === "no-speech") reset("Didn't catch that. Tap to talk.");
@@ -203,6 +291,7 @@ async function browserListen() {
     clearTimers(); stopPrime(); listening = false; curRec = null;   // release mic before TTS
     talk.classList.remove("listening");
     const text = finals.trim();
+    if (deliverCapture(text)) return;          // capturing a note
     if (text) handleTranscript(text);
     else if (!busy) reset("Didn't catch that. Tap to talk.");
   };
@@ -228,8 +317,8 @@ async function browserListen() {
 
 // Fallback path: record audio and send it to the server (Lumen) to transcribe.
 async function recordListen() {
-  if (busy || listening) return;
-  dbg("recordListen: getUserMedia");
+  if ((busy || listening) && !capture) return;   // capture bypasses busy (we're mid-read)
+  dbg("recordListen: getUserMedia" + (capture ? " (note)" : ""));
   try {
     mediaStream = await navigator.mediaDevices.getUserMedia({ audio: {
       echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
@@ -271,8 +360,8 @@ async function stopListening() {
   const wav = encodeWav(samples, recRate);
   try { await audioCtx.close(); } catch (e) {}
   dbg("stopListening: spoke=" + spoke + " speechMs=" + Math.round(speechMs) + " wav=" + wav.size + "B");
-  if (!spoke) { reset("Didn't catch that. Tap to talk."); return; }
-  setBusy("Transcribing…");
+  if (!spoke) { if (deliverCapture("")) return; reset("Didn't catch that. Tap to talk."); return; }
+  if (!capture) setBusy("Transcribing…");
   await transcribeServer(wav);
 }
 
@@ -304,7 +393,7 @@ function encodeWav(chunks, rate) {
 
 // ---------- turn pipeline ----------
 async function transcribeServer(wav) {
-  setBusy("Transcribing…");
+  if (!capture) setBusy("Transcribing…"); else setStatus("Saving note…");
   const fd = new FormData(); fd.append("audio", wav, "utterance.wav");
   const ctrl = new AbortController();
   const to = setTimeout(() => ctrl.abort(), 20000);   // never hang on a stalled STT
@@ -313,14 +402,16 @@ async function transcribeServer(wav) {
     const r = await fetch("/transcribe", { method: "POST", body: fd, signal: ctrl.signal });
     const j = await r.json();
     dbg("transcribe -> " + JSON.stringify(j).slice(0, 120));
-    if (j.error) { reset("Transcription unavailable right now. Tap to talk."); return; }
+    if (j.error) { if (deliverCapture("")) return; reset("Transcription unavailable right now. Tap to talk."); return; }
     text = j.text || "";
   } catch (e) {
     dbg("transcribe fetch failed: " + e.name);
+    if (deliverCapture("")) return;
     reset(e.name === "AbortError" ? "Transcription timed out. Tap to talk."
                                   : "Couldn't transcribe. Tap to talk.");
     return;
   } finally { clearTimeout(to); }
+  if (deliverCapture(text)) return;            // capturing a note
   if (!text) { reset("Didn't catch that. Tap to talk."); return; }
   handleTranscript(text);
 }
@@ -338,14 +429,14 @@ async function handleTranscript(text) {
   const reply = data.reply || "";
   replyEl.textContent = reply;
   if (reply) history.push({ role: "assistant", content: reply });
-  // Build the speech queue: the reply (not cached), then any document blocks (cached).
-  const queue = [];
-  if (reply) queue.push({ text: reply, cache: false });
-  if (data.document && data.document.chunks) {
-    setStatus("Reading " + (data.document.title || "document") + "…");
-    data.document.chunks.forEach(c => queue.push({ text: c, cache: true }));
+  const doc = data.document;
+  if (doc && doc.chunks && doc.chunks.length) {
+    // A "read me X" request: speak the short reply, then read block-by-block with notes.
+    if (reply) await speakQueue([{ text: reply, cache: false }]);
+    if (!stopped) await playDocument(doc.name, doc.title || "document", doc.chunks, !!doc.notemode);
+  } else {
+    await speakQueue(reply ? [{ text: reply, cache: false }] : []);
   }
-  await speakQueue(queue);
   reset("Tap to talk.");
 }
 
@@ -408,23 +499,72 @@ function silentWavUrl() {
 
 function playUrl(url) {
   return new Promise(res => {
-    player.onended = player.onerror = () => res();
+    const done = () => { if (curPlayResolve === res) curPlayResolve = null; res(); };
+    curPlayResolve = res;
+    player.onended = player.onerror = done;
     try { player.pause(); } catch (e) {}
     player.src = url;
     player.currentTime = 0;
-    player.play().catch(() => res());
+    player.play().catch(done);
   });
+}
+
+// Stop the clip that's playing right now (so the read loop moves on to a note), without
+// tearing down the audio session the way stopPlayback does.
+function cutClip() {
+  try { player.pause(); } catch (e) {}
+  if (curPlayResolve) { const r = curPlayResolve; curPlayResolve = null; r(); }
+}
+
+// Fully release the <audio> element, not just pause: on iOS a held element keeps the
+// audio session in "playback" mode and the next listen (record or recognize) fails.
+function releasePlayer() {
+  try { player.pause(); player.removeAttribute("src"); player.load(); } catch (e) {}
 }
 
 function stopPlayback() {
   stopped = true;
-  // Fully release the element, not just pause: on iOS a held <audio> keeps the audio
-  // session in playback mode and the next speech-recognition start silently fails.
-  try { player.pause(); player.removeAttribute("src"); player.load(); } catch (e) {}
+  releasePlayer();
+  if (curPlayResolve) { const r = curPlayResolve; curPlayResolve = null; r(); }
   stopBtn.classList.remove("show");
 }
 
+// Abort any in-progress listening (used when Stop is pressed mid-note-capture) and
+// resolve a pending capture as empty so the read loop doesn't hang.
+function abortListen() {
+  try { if (usingBrowser && curRec) curRec.abort(); } catch (e) {}
+  if (!usingBrowser && listening) {
+    listening = false;
+    try { procNode.disconnect(); srcNode.disconnect(); } catch (e) {}
+    try { mediaStream.getTracks().forEach(t => t.stop()); } catch (e) {}
+    try { audioCtx.close(); } catch (e) {}
+  }
+  deliverCapture("");
+}
+
+// Listen once and resolve with the transcript (""), using whichever STT engine this
+// device uses — reuses the exact same record/recognize paths as a normal turn.
+function listenForText() {
+  return new Promise(res => {
+    capture = res;
+    const mode = pickStt();
+    dbg("listenForText mode=" + mode);
+    if (mode === "browser" && SR) { usingBrowser = true; browserListen(); }
+    else { usingBrowser = false; recordListen(); }
+  });
+}
+
 // ---------- read a document by tap ----------
+// Play one bit of speech and wait for it to finish (used for cues between blocks).
+async function speakOne(text, cache) {
+  if (!text || stopped) return;
+  const blob = await fetchClip({ text, cache: !!cache });
+  if (!blob || stopped) return;
+  const url = URL.createObjectURL(blob);
+  await playUrl(url);
+  URL.revokeObjectURL(url);
+}
+
 async function readDocument(name, title) {
   unlockAudio();                             // tapped a document => unlock iOS audio
   stopPlayback(); setBusy("Loading " + title + "…");
@@ -436,26 +576,126 @@ async function readDocument(name, title) {
   } catch (e) { reset("Couldn't load that document."); return; }
   if (!data.chunks) { reset("Couldn't read that document."); return; }
   youEl.textContent = ""; replyEl.textContent = "Reading " + (data.title || title) + ".";
-  busyUI("Reading " + (data.title || title) + "…");
-  await speakQueue([ { text: "Reading " + (data.title || title) + ".", cache: false },
-                     ...data.chunks.map(c => ({ text: c, cache: true })) ]);
+  await playDocument(name, data.title || title, data.chunks, !!data.notemode);
   reset("Tap to talk.");
+}
+
+// Read a document block by block. Between blocks you can take a voice note two ways:
+//   • tap "📝 Note" any time  -> pause, dictate, save, then re-read the current block
+//   • per-document auto-ask   -> after each block Miles asks "Any notes?" and listens
+// Put the big center button into "reading" mode: green, labeled 📝 Note, tap = take a note.
+function readingBtn() {
+  busy = true; talk.classList.remove("busy", "listening"); talk.classList.add("reading");
+  talk.textContent = "📝 Note";
+}
+
+async function playDocument(name, title, chunks, autoAsk) {
+  stopped = false; reading = true; curDoc = { name, title }; notePending = false;
+  stopBtn.classList.add("show");
+  busyUI("Reading " + title + "…");
+  await speakOne("Reading " + title + ".", false);
+  let pending = chunks.length ? fetchClip({ text: chunks[0], cache: true }) : null;
+  let i = 0;
+  while (i < chunks.length && !stopped) {
+    curBlockIndex = i; curBlockText = chunks[i];
+    const blob = await pending;
+    pending = (i + 1 < chunks.length) ? fetchClip({ text: chunks[i + 1], cache: true }) : null;
+    if (stopped) break;
+    setStatus("Reading… (tap the button to take a note)");
+    readingBtn();
+    if (blob) { const url = URL.createObjectURL(blob); await playUrl(url); URL.revokeObjectURL(url); }
+    if (stopped) break;
+    if (notePending) {                       // tapped Note during/after this block
+      notePending = false;
+      await noteFlow(i, true);
+      if (stopped) break;
+      pending = fetchClip({ text: chunks[i], cache: true });   // re-read this block (cache hit)
+      continue;                              // don't advance — nothing gets missed
+    }
+    if (autoAsk) { await autoAskFlow(i); if (stopped) break; }
+    i++;
+  }
+  endRead();
+}
+
+function endRead() {
+  reading = false; curDoc = null; curBlockIndex = -1; curBlockText = "";
+  notePending = false;
+  talk.classList.remove("reading"); stopBtn.classList.remove("show");
+  releasePlayer();
+  loadDocuments();                 // refresh tiles so a newly-created 📓 (notes) shows up
+}
+
+// Tapped the Note button: pause, take a dictated note tagged to the current block.
+async function noteFlow(blockIdx, tapped) {
+  inNote = true;
+  try {
+    if (tapped) await speakOne("Go ahead.", false);
+    if (stopped) return;
+    talk.classList.remove("reading");        // the STT engine will show the listening state
+    releasePlayer();                         // free the audio session before listening (iOS)
+    setStatus("Listening for your note…");
+    const text = await listenForText();
+    if (stopped) return;
+    if (isNote(text)) { await saveNote(blockIdx, text); await speakOne("Noted.", false); }
+    else if (tapped) await speakOne("Okay, no note.", false);
+  } finally { inNote = false; }
+}
+
+// Auto-ask mode: after a block, ask whether there's a note and listen briefly.
+async function autoAskFlow(blockIdx) {
+  if (stopped) return;
+  inNote = true;
+  try {
+    await speakOne("Any notes?", false);
+    if (stopped) return;
+    talk.classList.remove("reading");        // the STT engine will show the listening state
+    releasePlayer();                         // free the audio session before listening (iOS)
+    setStatus("Listening… (say your note, or “no”)");
+    const text = await listenForText();
+    if (stopped) return;
+    if (isNote(text)) { await saveNote(blockIdx, text); await speakOne("Noted.", false); }
+  } finally { inNote = false; }
+}
+
+// Silence or a short "no"/"skip"/"keep going" => not a note; anything else is the note.
+function isNote(text) {
+  const t = (text || "").trim().toLowerCase().replace(/[.!?]+$/, "");
+  if (!t) return false;
+  return !/^(no|nope|nah|skip|cancel|nothing|no thanks?|keep going|continue|next|go on|all good|i'?m good)$/.test(t);
+}
+
+async function saveNote(blockIdx, text) {
+  setStatus("Saving note…");
+  try {
+    await fetch("/note", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: curDoc && curDoc.name, title: curDoc && curDoc.title,
+                             block_index: blockIdx, block_text: curBlockText, note: text }) });
+    dbg("note saved: " + text);
+  } catch (e) { dbg("note save failed: " + e); }
 }
 
 // ---------- UI state ----------
 function setBusy(msg) { busy = true; talk.classList.add("busy"); talk.classList.remove("listening");
   talk.textContent = "…"; setStatus(msg); }
 function busyUI(msg) { busy = true; talk.classList.add("busy"); talk.textContent = "Speaking…"; setStatus(msg); }
-function reset(msg) { busy = false; listening = false; talk.classList.remove("busy", "listening");
+function reset(msg) { busy = false; listening = false; talk.classList.remove("busy", "listening", "reading");
   talk.textContent = "Tap to talk"; setStatus(msg || "Tap the button and speak."); }
 
 talk.onclick = () => {
   unlockAudio();                             // runs inside the tap gesture (iOS audio unlock)
+  if (reading && !capture && !notePending && !inNote) { // big button = take a note while reading
+    notePending = true;
+    talk.classList.remove("reading"); talk.textContent = "…";
+    setStatus("Note coming up…");
+    cutClip();                               // stop the current clip so the note starts
+    return;
+  }
   if (busy) return;
   if (listening) { if (usingBrowser && curRec) curRec.stop(); else stopListening(); return; }
   startListening();
 };
-stopBtn.onclick = () => { stopPlayback(); reset("Stopped. Tap to talk."); };
+stopBtn.onclick = () => { stopped = true; abortListen(); stopPlayback(); reset("Stopped. Tap to talk."); };
 
 // ---------- documents list ----------
 async function loadDocuments() {
@@ -466,12 +706,165 @@ async function loadDocuments() {
   docs.forEach(d => {
     const el = document.createElement("div");
     el.className = "doc";
-    el.innerHTML = '<span class="ic">📄</span><span></span>';
-    el.querySelector("span:last-child").textContent = d.title;
+    if (d.kind === "video") { renderVideoTile(el, d); docsEl.appendChild(el); return; }
+    el.innerHTML = '<span class="ic"></span><span class="meta"><span class="name"></span>'
+                 + '<a class="sub" rel="noopener"></a></span>'
+                 + (d.has_notes ? '<span class="nt" title="View notes">📓</span>' : '')
+                 + '<span class="nm" title="Ask for notes after each paragraph"></span>'
+                 + '<span class="del" title="Remove">✕</span>';
+    el.querySelector(".ic").textContent = d.source ? "🔗" : "📄";
+    el.querySelector(".name").textContent = d.title;
+    const nt = el.querySelector(".nt");
+    if (nt) nt.onclick = (e) => { e.stopPropagation(); openNotes(d.name, d.title); };
+    const nm = el.querySelector(".nm");
+    nm.textContent = d.notemode ? "🔔" : "🔕";
+    nm.classList.toggle("on", !!d.notemode);
+    nm.onclick = (e) => { e.stopPropagation(); toggleNoteMode(d.name, nm); };
+    const sub = el.querySelector(".sub");
+    if (d.source) {                                   // a link: open the source directly
+      el.title = d.source;
+      sub.textContent = d.source.replace(/^https?:\/\//, "");
+      sub.href = d.source; sub.target = "_blank";
+    } else {                                           // a file: download it directly
+      sub.textContent = "⬇ Download";
+      sub.href = "/document/file?name=" + encodeURIComponent(d.name);
+      sub.setAttribute("download", "");
+    }
+    sub.onclick = (e) => e.stopPropagation();          // don't trigger a read
     el.onclick = () => readDocument(d.name, d.title);
+    el.querySelector(".del").onclick = (e) => { e.stopPropagation(); deleteDocument(d.name, d.title); };
     docsEl.appendChild(el);
   });
 }
+
+// A video tile. YouTube shows a thumbnail + embeds; a direct file URL shows a 🎬 and
+// plays in an HTML5 <video>. Tapping the tile plays here; the link opens the source.
+function renderVideoTile(el, d) {
+  el.classList.add("video");
+  const isYT = d.provider === "youtube";
+  el.innerHTML = (isYT ? '<img class="thumb" alt="">' : '<span class="ic">🎬</span>')
+               + '<span class="meta"><span class="name"></span><a class="sub" rel="noopener"></a></span>'
+               + '<span class="del" title="Remove">✕</span>';
+  if (isYT) {
+    const img = el.querySelector(".thumb");
+    img.src = "https://i.ytimg.com/vi/" + d.video_id + "/mqdefault.jpg";
+    img.onerror = () => img.replaceWith(Object.assign(document.createElement("span"),
+                                                      { className: "ic", textContent: "▶️" }));
+  }
+  el.querySelector(".name").textContent = d.title;
+  const sub = el.querySelector(".sub");
+  sub.textContent = "▶ Play · " + (isYT ? ("youtu.be/" + d.video_id)
+                                         : (d.source || "").replace(/^https?:\/\//, "").slice(0, 42));
+  sub.href = d.source || d.src || "#";
+  sub.target = "_blank";
+  sub.onclick = (e) => e.stopPropagation();              // the link opens the source directly
+  el.onclick = () => openVideo(d);                       // the tile plays it here
+  el.querySelector(".del").onclick = (e) => { e.stopPropagation(); deleteDocument(d.name, d.title); };
+}
+
+function openVideo(d) {
+  stopPlayback();                                        // don't talk over the video
+  $("videoTitle").textContent = d.title || "Video";
+  const frame = $("videoFrame"), vid = $("videoEl");
+  if (d.provider === "file") {                           // a direct video file: HTML5 player
+    frame.style.display = "none"; frame.src = "about:blank";
+    vid.style.display = "block"; vid.src = d.src || d.source; vid.play().catch(() => {});
+  } else {                                               // YouTube or an embed (e.g. Box): iframe
+    vid.style.display = "none"; vid.removeAttribute("src"); vid.load();
+    frame.style.display = "block";
+    frame.src = d.provider === "embed" ? d.embed
+              : "https://www.youtube-nocookie.com/embed/" + encodeURIComponent(d.video_id)
+                + "?autoplay=1&rel=0&playsinline=1";
+  }
+  $("videoModal").classList.add("show");
+}
+function closeVideo() {
+  $("videoModal").classList.remove("show");
+  $("videoFrame").src = "about:blank";
+  const vid = $("videoEl"); try { vid.pause(); } catch (e) {} vid.removeAttribute("src"); vid.load();
+}
+$("videoClose").onclick = closeVideo;
+$("videoModal").onclick = (e) => { if (e.target.id === "videoModal") closeVideo(); };
+
+// Show a document's saved notes in an overlay (view / read aloud / download).
+async function openNotes(name, title) {
+  let j;
+  try {
+    const r = await fetch("/note?name=" + encodeURIComponent(name));
+    if (!r.ok) throw 0;
+    j = await r.json();
+  } catch (e) { setStatus("No notes for that document yet."); return; }
+  $("notesTitle").textContent = "Notes — " + title;
+  $("notesBody").textContent = j.text || "";
+  $("notesDownload").href = "/note?download=1&name=" + encodeURIComponent(name);
+  $("notesModal").classList.add("show");
+}
+function closeNotes() { $("notesModal").classList.remove("show"); }
+$("notesClose").onclick = closeNotes;
+$("notesModal").onclick = (e) => { if (e.target.id === "notesModal") closeNotes(); };
+$("notesRead").onclick = () => {
+  const items = ($("notesBody").textContent || "").split(/\n/).map(l => l.trim())
+    .filter(l => l && !l.startsWith("#") && !l.startsWith(">"))   // skip headings/timestamps/context
+    .map(l => ({ text: l, cache: false }));
+  if (!items.length) { setStatus("Nothing to read."); return; }
+  unlockAudio(); closeNotes();
+  (async () => { busyUI("Reading notes…"); await speakQueue(items); reset("Tap to talk."); })();
+};
+
+// Toggle "ask for notes after each paragraph" for one document.
+async function toggleNoteMode(name, el) {
+  const on = !el.classList.contains("on");
+  try {
+    const r = await fetch("/document/notemode", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, on }) });
+    const j = await r.json(); if (!r.ok || j.error) throw 0;
+    el.classList.toggle("on", !!j.notemode);
+    el.textContent = j.notemode ? "🔔" : "🔕";
+    setStatus(j.notemode ? "Will ask for notes after each paragraph." : "Auto-ask for notes off.");
+  } catch (e) { setStatus("Couldn't change that setting."); }
+}
+
+async function deleteDocument(name, title) {
+  if (!confirm("Remove “" + title + "”? It's moved to a trash folder and can be recovered.")) return;
+  try {
+    const r = await fetch("/document/delete", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }) });
+    if (!r.ok) throw 0;
+  } catch (e) { setStatus("Couldn't remove that document."); return; }
+  setStatus("Removed " + title + ".");
+  loadDocuments();
+}
+
+async function uploadDocument(file) {
+  if (!file) return;
+  setStatus("Adding " + file.name + "…");
+  const fd = new FormData(); fd.append("file", file);
+  try {
+    const r = await fetch("/document/upload", { method: "POST", body: fd });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.error) { setStatus("Couldn't add: " + (j.error || ("error " + r.status))); return; }
+    setStatus("Added " + (j.title || file.name) + ".");
+  } catch (e) { setStatus("Couldn't add that file."); return; }
+  loadDocuments();
+}
+
+async function addUrlDocument() {
+  const url = (prompt("Enter a web page, document, or YouTube URL to add:") || "").trim();
+  if (!url) return;
+  setStatus("Fetching " + url + "…");
+  try {
+    const r = await fetch("/document/add_url", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.error) { setStatus("Couldn't add URL: " + (j.error || ("error " + r.status))); return; }
+    setStatus("Added " + (j.kind === "video" ? "video " : "") + (j.title || url) + ".");
+  } catch (e) { setStatus("Couldn't reach that URL."); return; }
+  loadDocuments();
+}
+
+$("adddoc").onclick = () => $("fileinput").click();
+$("addurl").onclick = addUrlDocument;
+$("fileinput").onchange = (e) => { const f = e.target.files[0]; e.target.value = ""; uploadDocument(f); };
 
 (async () => {
   try {

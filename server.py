@@ -23,12 +23,15 @@ import ssl
 import sys
 import hmac
 import json
+import time
 import difflib
 import hashlib
 
 import yaml
+import requests
 from flask import Flask, Response, jsonify, request, send_file, send_from_directory
 from werkzeug.security import check_password_hash
+from werkzeug.utils import secure_filename
 from openai import OpenAI
 
 import lumen                       # NCSA Lumen gateway: base URL + API key
@@ -36,7 +39,218 @@ import lumen                       # NCSA Lumen gateway: base URL + API key
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
 DOCS_DIR = os.path.join(HERE, "documents")
+NOTES_DIR = os.path.join(HERE, "notes")                  # one plain notes file per document
+SOURCES_FILE = os.path.join(DOCS_DIR, ".sources.json")   # maps doc filename -> origin URL
+NOTEMODE_FILE = os.path.join(DOCS_DIR, ".notemode.json")  # docs with "ask after each paragraph" on
+VIDEOS_FILE = os.path.join(DOCS_DIR, ".videos.json")     # YouTube video entries (playable, not read)
 USERS_FILE = os.environ.get("MILES_USERS", os.path.join(HERE, "users.csv"))
+
+
+def _load_sources():
+    """Filename -> source URL for docs added from a link. Missing/corrupt -> {}."""
+    try:
+        with open(SOURCES_FILE, encoding="utf-8") as fh:
+            d = json.load(fh)
+            return d if isinstance(d, dict) else {}
+    except Exception:                                    # noqa: BLE001
+        return {}
+
+
+def _set_source(name, url):
+    src = _load_sources()
+    src[name] = url
+    try:
+        os.makedirs(DOCS_DIR, exist_ok=True)
+        with open(SOURCES_FILE, "w", encoding="utf-8") as fh:
+            json.dump(src, fh)
+    except Exception as e:                               # noqa: BLE001
+        print(f"couldn't record source for {name}: {e}", flush=True)
+
+
+def _clear_source(name):
+    src = _load_sources()
+    if src.pop(name, None) is not None:
+        try:
+            with open(SOURCES_FILE, "w", encoding="utf-8") as fh:
+                json.dump(src, fh)
+        except Exception:                                # noqa: BLE001
+            pass
+
+
+def _notemode_set():
+    """Set of doc filenames that have 'ask for notes after each paragraph' turned on."""
+    try:
+        with open(NOTEMODE_FILE, encoding="utf-8") as fh:
+            d = json.load(fh)
+            return set(d) if isinstance(d, list) else set()
+    except Exception:                                    # noqa: BLE001
+        return set()
+
+
+def _set_notemode(name, on):
+    names = _notemode_set()
+    names.discard(name) if not on else names.add(name)
+    try:
+        os.makedirs(DOCS_DIR, exist_ok=True)
+        with open(NOTEMODE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(sorted(names), fh)
+    except Exception as e:                               # noqa: BLE001
+        print(f"couldn't save note-mode for {name}: {e}", flush=True)
+    return name in names
+
+
+def _notes_path(doc_name):
+    """Path to the plain notes file for a document (notes/<stem>.md)."""
+    stem = secure_filename(os.path.splitext(doc_name)[0]) or "notes"
+    return os.path.join(NOTES_DIR, stem + ".md")
+
+
+# --- Videos (playable tiles, not read-aloud documents) -----------------------
+# Two kinds: YouTube links (embedded player) and direct video-file URLs (HTML5 <video>).
+_VIDEO_EXTS = (".mp4", ".m4v", ".webm", ".ogg", ".ogv", ".mov", ".mkv", ".m3u8", ".mpd", ".avi")
+
+
+def _youtube_id(url):
+    """Return the 11-char video id if this is a YouTube URL, else None."""
+    m = re.match(r"^https?://(?:www\.|m\.|music\.)?"
+                 r"(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|embed/|live/)|youtu\.be/)"
+                 r"([A-Za-z0-9_-]{11})", url, re.I)
+    return m.group(1) if m else None
+
+
+def _is_video_file_url(url):
+    """True if the URL path ends in a known video extension."""
+    return url.split("?", 1)[0].split("#", 1)[0].lower().endswith(_VIDEO_EXTS)
+
+
+def _head_is_video(url):
+    """Cheaply check (HEAD) whether a URL serves a video, for links with no extension."""
+    try:
+        r = requests.head(url, timeout=8, allow_redirects=True,
+                          headers={"User-Agent": "Miles/1.0"})
+        return (r.headers.get("Content-Type") or "").lower().startswith("video/")
+    except Exception:                                    # noqa: BLE001
+        return False
+
+
+def _embed_url(url):
+    """For provider pages whose media plays only inside their own embeddable viewer,
+    return an iframe-able embed URL (else None). Box shared links are the common case."""
+    # Box shared link: https://<org>.box.com/s/<id>  ->  https://<org>.app.box.com/embed/s/<id>
+    m = re.match(r"^https?://([a-z0-9-]+\.)?box\.com/s/([A-Za-z0-9!_-]+)", url, re.I)
+    if m:
+        sub = (m.group(1) or "").rstrip(".").lower()
+        host = "app.box.com" if sub in ("", "www", "app") else f"{sub}.app.box.com"
+        return f"https://{host}/embed/s/{m.group(2)}"
+    return None
+
+
+def _page_title(url):
+    """Best-effort page <title> (for naming an embedded video), minus a provider suffix."""
+    try:
+        r = requests.get(url, timeout=12, allow_redirects=True,
+                         headers={"User-Agent": "Miles/1.0"})
+        if r.ok:
+            from lxml import html as lxml_html
+            t = (lxml_html.fromstring(r.text).findtext(".//title") or "").strip()
+            t = re.sub(r"\s*[|·–-]\s*(Powered by )?Box\s*$", "", t, flags=re.I)
+            if t:
+                return t
+    except Exception:                                    # noqa: BLE001
+        pass
+    return None
+
+
+def _youtube_title(video_id, url):
+    """Best-effort video title via YouTube's public oEmbed (no API key). Falls back to id."""
+    try:
+        r = requests.get("https://www.youtube.com/oembed",
+                         params={"url": "https://www.youtube.com/watch?v=" + video_id,
+                                 "format": "json"},
+                         timeout=10, headers={"User-Agent": "Miles/1.0"})
+        if r.ok:
+            t = (r.json().get("title") or "").strip()
+            if t:
+                return t
+    except Exception:                                    # noqa: BLE001
+        pass
+    return "YouTube video " + video_id
+
+
+def _load_videos():
+    try:
+        with open(VIDEOS_FILE, encoding="utf-8") as fh:
+            d = json.load(fh)
+            return d if isinstance(d, list) else []
+    except Exception:                                    # noqa: BLE001
+        return []
+
+
+def _save_videos(vids):
+    try:
+        os.makedirs(DOCS_DIR, exist_ok=True)
+        with open(VIDEOS_FILE, "w", encoding="utf-8") as fh:
+            json.dump(vids, fh)
+    except Exception as e:                               # noqa: BLE001
+        print(f"couldn't save videos: {e}", flush=True)
+
+
+def _video_provider(v):
+    return v.get("provider") or ("youtube" if v.get("video_id") else "file")
+
+
+def _video_key(v):
+    """Stable tile id: yt:<video_id> for YouTube, vid:<hash-of-url> for a file."""
+    if _video_provider(v) == "youtube":
+        return "yt:" + v["video_id"]
+    return "vid:" + hashlib.sha1((v.get("url") or "").encode()).hexdigest()[:12]
+
+
+def _video_item(v):
+    """Normalize a stored entry into a tile dict for /documents."""
+    prov = _video_provider(v)
+    item = {"name": _video_key(v), "title": v.get("title") or "Video",
+            "kind": "video", "provider": prov, "source": v.get("url")}
+    if prov == "youtube":
+        item["video_id"] = v.get("video_id")
+    elif prov == "embed":
+        item["embed"] = v.get("embed")                   # played in an iframe (e.g. Box)
+    else:
+        item["src"] = v.get("url")                       # played directly by <video>
+    return item
+
+
+def _add_youtube(video_id, url, title):
+    vids = _load_videos()
+    if not any(x.get("video_id") == video_id for x in vids):            # de-dup
+        vids.append({"provider": "youtube", "video_id": video_id, "url": url, "title": title})
+        _save_videos(vids)
+    return _video_item({"provider": "youtube", "video_id": video_id, "url": url, "title": title})
+
+
+def _add_file_video(url, title):
+    vids = _load_videos()
+    if not any(_video_provider(x) == "file" and x.get("url") == url for x in vids):   # de-dup
+        vids.append({"provider": "file", "url": url, "title": title})
+        _save_videos(vids)
+    return _video_item({"provider": "file", "url": url, "title": title})
+
+
+def _add_embed(url, embed, title):
+    vids = _load_videos()
+    if not any(_video_provider(x) == "embed" and x.get("url") == url for x in vids):   # de-dup
+        vids.append({"provider": "embed", "url": url, "embed": embed, "title": title})
+        _save_videos(vids)
+    return _video_item({"provider": "embed", "url": url, "embed": embed, "title": title})
+
+
+def _remove_video(name):
+    vids = _load_videos()
+    kept = [v for v in vids if _video_key(v) != name]
+    if len(kept) != len(vids):
+        _save_videos(kept)
+        return True
+    return False
 
 # --- config ----------------------------------------------------------------
 def _load_config():
@@ -72,6 +286,12 @@ SILENCE_MS = int(CONFIG.get("silence_ms", 1200))
 NETWORK = str(CONFIG.get("network", "local")).strip().lower()
 HOST_DEFAULT = "0.0.0.0" if NETWORK in ("lan", "network", "all", "0.0.0.0") else "127.0.0.1"
 PORT_DEFAULT = int(CONFIG.get("port", 5005))
+# HTTPS is on by default (mic/getUserMedia needs a secure context). config https: false
+# or the MILES_HTTP env var forces plain http. Point ssl_cert/ssl_key at a real cert to
+# use your own instead of the auto-generated self-signed one.
+HTTPS = bool(CONFIG.get("https", True))
+SSL_CERT = CONFIG.get("ssl_cert") or None
+SSL_KEY = CONFIG.get("ssl_key") or None
 _VOICE = CONFIG.get("voice") or {}
 EL_VOICE_ID = _VOICE.get("id", "sJOXQXNK4fB4gu5vBL8z")
 EL_MODEL = _VOICE.get("model", "eleven_multilingual_v2")
@@ -124,12 +344,18 @@ def list_documents():
     """Readable files in documents/ (name + extension), sorted by name."""
     out = []
     if os.path.isdir(DOCS_DIR):
+        sources = _load_sources()
+        notemode = _notemode_set()
         for name in sorted(os.listdir(DOCS_DIR)):
             if name.startswith("."):
                 continue
             ext = os.path.splitext(name)[1].lower()
             if ext in READABLE_EXTS and os.path.isfile(os.path.join(DOCS_DIR, name)):
-                out.append({"name": name, "title": os.path.splitext(name)[0]})
+                out.append({"name": name,
+                            "title": os.path.splitext(name)[0].replace("_", " "),
+                            "source": sources.get(name),
+                            "notemode": name in notemode,
+                            "has_notes": os.path.isfile(_notes_path(name))})
     return out
 
 
@@ -163,9 +389,17 @@ def match_document(query):
     docs = list_documents()
     if not docs or not query:
         return None
-    q = query.strip().lower()
-    stems = {d["title"].lower(): d for d in docs}
-    if q in stems:                                   # exact title
+    def norm(s):                                     # strip extension, underscores -> spaces
+        base, ext = os.path.splitext(s.strip().lower())
+        if ext not in READABLE_EXTS:
+            base = s.strip().lower()
+        return base.replace("_", " ")
+    q = norm(query)
+    stems = {}
+    for d in docs:
+        stems[norm(d["title"])] = d                  # title words
+        stems[norm(d["name"])] = d                   # filename stem
+    if q in stems:                                   # exact match
         return stems[q]
     for title, d in stems.items():                   # substring either way
         if q in title or title in q:
@@ -286,6 +520,7 @@ def _action_instruction():
 
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = int(CONFIG.get("upload_max_mb", 50)) * 1024 * 1024
 
 
 # --- optional HTTP Basic Auth (open when there is no users.csv) -------------
@@ -375,7 +610,8 @@ def transcribe():
 
 @app.route("/documents")
 def documents():
-    return jsonify({"documents": list_documents()})
+    vids = [_video_item(v) for v in _load_videos() if (v.get("video_id") or v.get("url"))]
+    return jsonify({"documents": list_documents() + vids})
 
 
 @app.route("/document/read", methods=["POST"])
@@ -393,7 +629,236 @@ def document_read():
     except Exception as e:                            # noqa: BLE001
         return jsonify({"error": f"could not read: {e}"}), 500
     return jsonify({"name": doc["name"], "title": doc["title"],
+                    "notemode": doc["name"] in _notemode_set(),
                     "chunks": chunk_text(text)})
+
+
+def _save_doc_bytes(name, data):
+    """Write bytes into DOCS_DIR under a sanitized, de-duplicated name; return the name."""
+    os.makedirs(DOCS_DIR, exist_ok=True)
+    base, e = os.path.splitext(name)
+    final, i = name, 1
+    while os.path.exists(os.path.join(DOCS_DIR, final)):  # don't overwrite an existing doc
+        final = f"{base} ({i}){e}"
+        i += 1
+    with open(os.path.join(DOCS_DIR, final), "wb") as fh:
+        fh.write(data)
+    return final
+
+
+@app.route("/document/upload", methods=["POST"])
+def document_upload():
+    """Save an uploaded file into the library (txt/md/pdf/docx). Names are sanitized
+    and de-duplicated so an upload never escapes the folder or clobbers an existing doc."""
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return jsonify({"error": "no file"}), 400
+    ext = os.path.splitext(f.filename)[1].lower()
+    if ext not in READABLE_EXTS:
+        return jsonify({"error": "unsupported type"}), 400
+    name = secure_filename(f.filename) or ("document" + ext)
+    if not name.lower().endswith(ext):                   # secure_filename may drop the ext
+        name += ext
+    final = _save_doc_bytes(name, f.read())
+    return jsonify({"name": final, "title": os.path.splitext(final)[0].replace("_", " ")})
+
+
+def _url_title(url, title):
+    """A filename stem for a fetched URL: its <title> if any, else the last path segment."""
+    if title:
+        return title
+    from urllib.parse import urlparse
+    p = urlparse(url)
+    base = (p.path.rstrip("/").rsplit("/", 1)[-1] or p.netloc) or "page"
+    return os.path.splitext(base)[0] or p.netloc or "page"
+
+
+def _html_to_text(html_str, url):
+    """Extract a page's title and readable text as paragraph blocks (so it reads
+    block-by-block). Prefers <article>/<main>; drops nav/scripts/boilerplate."""
+    from lxml import html as lxml_html
+    doc = lxml_html.fromstring(html_str)
+    title = (doc.findtext(".//title") or "").strip()
+    for el in doc.xpath("//script|//style|//noscript|//nav|//header|//footer"
+                        "|//aside|//form|//svg|//button|//figure"):
+        el.drop_tree()
+    root = doc.find(".//article")
+    if root is None:
+        root = doc.find(".//main")
+    if root is None:
+        root = doc.find(".//body")
+    if root is None:
+        root = doc
+    if not title:
+        h1 = root.find(".//h1")
+        if h1 is not None:
+            title = " ".join((h1.text_content() or "").split())
+    blocks = []
+    for el in root.iter("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "pre"):
+        txt = " ".join((el.text_content() or "").split())
+        if txt:
+            blocks.append(txt)
+    body = "\n\n".join(blocks)
+    title = title or _url_title(url, None)
+    if title and not body.lower().startswith(title.lower()):
+        body = "# " + title + "\n\n" + body
+    return title, body
+
+
+@app.route("/document/add_url", methods=["POST"])
+def document_add_url():
+    """Fetch a web page (or a linked PDF / text file) and save it as a document."""
+    url = ((request.json or {}).get("url") or "").strip()
+    if not url:
+        return jsonify({"error": "no url"}), 400
+    if not re.match(r"^https?://", url, re.I):
+        url = "https://" + url                           # allow a bare domain
+    if not re.match(r"^https?://[^/\s]+", url, re.I):
+        return jsonify({"error": "invalid url"}), 400
+    # A YouTube link becomes a playable video tile, not a scraped text document.
+    vid = _youtube_id(url)
+    if vid:
+        v = _add_youtube(vid, url, _youtube_title(vid, url))
+        return jsonify({**v})
+    # A direct video-file URL (by extension, or by content-type for extensionless links)
+    # becomes a playable tile too — streamed by the browser, never downloaded here.
+    if _is_video_file_url(url) or _head_is_video(url):
+        v = _add_file_video(url, _url_title(url, None))
+        return jsonify({**v})
+    # A provider page that only plays in its own viewer (e.g. a Box shared link): embed it.
+    emb = _embed_url(url)
+    if emb:
+        v = _add_embed(url, emb, _page_title(url) or _url_title(url, None))
+        return jsonify({**v})
+    try:
+        # Generic User-Agent — never leak the user's identity to the fetched site.
+        r = requests.get(url, timeout=20, allow_redirects=True,
+                         headers={"User-Agent": "Miles/1.0 (document reader)"})
+        r.raise_for_status()
+    except Exception as e:                               # noqa: BLE001
+        print(f"add_url fetch failed: {e}", flush=True)
+        return jsonify({"error": "couldn't fetch that URL"}), 502
+    if len(r.content) > app.config["MAX_CONTENT_LENGTH"]:
+        return jsonify({"error": "page too large"}), 413
+    ctype = (r.headers.get("Content-Type") or "").lower()
+    path_lower = url.split("?", 1)[0].lower()
+    if ctype.startswith("video/"):                       # a video after all — play, don't save
+        return jsonify({**_add_file_video(url, _url_title(url, None))})
+    if "pdf" in ctype or path_lower.endswith(".pdf"):
+        kind, data, title = ".pdf", r.content, _url_title(url, None)
+    elif "html" in ctype or "<html" in (r.text[:2000].lower()):
+        title, text = _html_to_text(r.text, url)
+        kind, data = ".md", text.encode("utf-8")
+    else:                                                # treat anything else as plain text
+        kind, data, title = ".txt", r.content, _url_title(url, None)
+    if not data.strip():
+        return jsonify({"error": "no readable text found"}), 422
+    name = (secure_filename(title) or "page")
+    if not name.lower().endswith(kind):
+        name += kind
+    final = _save_doc_bytes(name, data)
+    _set_source(final, url)
+    return jsonify({"name": final, "title": os.path.splitext(final)[0].replace("_", " "), "source": url})
+
+
+@app.route("/document/delete", methods=["POST"])
+def document_delete():
+    """Remove a document from the library. It's moved to documents/.trash (recoverable),
+    not hard-deleted."""
+    name = (request.json or {}).get("name") or ""
+    if name.startswith(("yt:", "vid:")):                 # a video entry, not a file
+        return jsonify({"ok": _remove_video(name)})
+    path = _safe_doc_path(name)
+    if not path:
+        return jsonify({"error": "not found"}), 404
+    trash = os.path.join(DOCS_DIR, ".trash")
+    os.makedirs(trash, exist_ok=True)
+    base = os.path.basename(path)
+    root, e = os.path.splitext(base)
+    dest, i = os.path.join(trash, base), 1
+    while os.path.exists(dest):
+        dest = os.path.join(trash, f"{root} ({i}){e}")
+        i += 1
+    os.replace(path, dest)
+    _clear_source(os.path.basename(path))
+    _set_notemode(os.path.basename(path), False)
+    return jsonify({"ok": True})
+
+
+@app.route("/document/file")
+def document_file():
+    """Serve a document's raw bytes as a download (used by the tile's download link)."""
+    path = _safe_doc_path(request.args.get("name") or "")
+    if not path:
+        return jsonify({"error": "not found"}), 404
+    return send_from_directory(DOCS_DIR, os.path.basename(path), as_attachment=True)
+
+
+@app.route("/cert")
+def download_cert():
+    """Download the self-signed cert so a phone can install + trust it (no more warning,
+    and a reliable secure context for the microphone)."""
+    cert = os.path.join(HERE, "cert.pem")
+    if not os.path.exists(cert):
+        return jsonify({"error": "no cert (running over http?)"}), 404
+    return send_file(cert, as_attachment=True, download_name="miles-cert.pem",
+                     mimetype="application/x-x509-ca-cert")
+
+
+@app.route("/document/notemode", methods=["POST"])
+def document_notemode():
+    """Turn 'ask for notes after each paragraph' on/off for one document."""
+    body = request.json or {}
+    doc = match_document(body.get("name") or body.get("title") or "")
+    if not doc:
+        return jsonify({"error": "not found"}), 404
+    on = _set_notemode(doc["name"], bool(body.get("on")))
+    return jsonify({"name": doc["name"], "notemode": on})
+
+
+@app.route("/note", methods=["GET"])
+def get_note():
+    """Return a document's saved notes (text), or download them, or 404 if none."""
+    doc = match_document(request.args.get("name") or "")
+    name = doc["name"] if doc else (request.args.get("name") or "")
+    path = _notes_path(name)
+    if not os.path.isfile(path):
+        return jsonify({"error": "no notes"}), 404
+    if request.args.get("download"):
+        return send_from_directory(NOTES_DIR, os.path.basename(path), as_attachment=True)
+    with open(path, encoding="utf-8") as fh:
+        return jsonify({"text": fh.read(), "file": os.path.basename(path)})
+
+
+@app.route("/note", methods=["POST"])
+def add_note():
+    """Append a spoken note to the document's plain notes file (notes/<stem>.md)."""
+    body = request.json or {}
+    note = (body.get("note") or "").strip()
+    if not note:
+        return jsonify({"error": "empty note"}), 400
+    doc = match_document(body.get("name") or body.get("title") or "")
+    title = (doc["title"] if doc else (body.get("title") or "document"))
+    doc_name = doc["name"] if doc else (body.get("name") or "document")
+    path = _notes_path(doc_name)
+    near = (body.get("block_text") or "").strip().replace("\n", " ")
+    if len(near) > 90:
+        near = near[:90].rsplit(" ", 1)[0] + "…"
+    stamp = time.strftime("%Y-%m-%d %H:%M")
+    try:
+        os.makedirs(NOTES_DIR, exist_ok=True)
+        new = not os.path.exists(path)
+        with open(path, "a", encoding="utf-8") as fh:
+            if new:
+                fh.write(f"# Notes — {title}\n\n")
+            fh.write(f"## {stamp}\n")
+            if near:
+                fh.write(f"> {near}\n\n")
+            fh.write(note + "\n\n")
+    except Exception as e:                               # noqa: BLE001
+        print(f"note save failed: {e}", flush=True)
+        return jsonify({"error": "couldn't save note"}), 500
+    return jsonify({"ok": True, "file": os.path.basename(path)})
 
 
 @app.route("/ask", methods=["POST"])
@@ -428,6 +893,7 @@ def ask():
                 chunks = []
                 result["reply"] = f"I found {doc['title']} but couldn't read it."
             result["document"] = {"name": doc["name"], "title": doc["title"],
+                                  "notemode": doc["name"] in _notemode_set(),
                                   "chunks": chunks}
             if not spoken:
                 result["reply"] = f"Reading {doc['title']}."
@@ -492,12 +958,56 @@ def speak():
     return send_file(io.BytesIO(audio), mimetype="audio/mpeg")
 
 
+def _san_entries():
+    """Names/addresses the self-signed cert should cover: localhost, loopback, this
+    machine's hostname (+ .local for iOS/Bonjour), and the current LAN IP — so a phone
+    reaching https://<lan-ip>:port doesn't hit a hard cert-mismatch failure."""
+    import socket
+    from cryptography import x509
+    import ipaddress
+    entries = [x509.DNSName("localhost"),
+               x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+               x509.IPAddress(ipaddress.ip_address("::1"))]
+    try:
+        host = socket.gethostname()
+        if host:
+            entries.append(x509.DNSName(host))
+            if not host.endswith(".local"):
+                entries.append(x509.DNSName(host + ".local"))
+    except Exception:                                    # noqa: BLE001
+        pass
+    ip = _lan_ip()
+    if ip:
+        try: entries.append(x509.IPAddress(ipaddress.ip_address(ip)))
+        except Exception: pass                           # noqa: BLE001
+    return entries
+
+
+def _cert_covers(cert_path, want_ip):
+    """True if the stored cert already lists want_ip in its SAN (so we can reuse it)."""
+    if not want_ip:
+        return True
+    try:
+        from cryptography import x509
+        import ipaddress
+        crt = x509.load_pem_x509_certificate(open(cert_path, "rb").read())
+        san = crt.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        return ipaddress.ip_address(want_ip) in san.get_values_for_type(x509.IPAddress)
+    except Exception:                                    # noqa: BLE001
+        return False
+
+
 def _ssl_context():
-    """Self-signed cert for local HTTPS (mic access needs a secure context).
-    Reused across restarts; generated on first run."""
+    """TLS context for HTTPS. Uses a real cert if ssl_cert/ssl_key are configured,
+    otherwise a self-signed cert (regenerated when the LAN IP it must cover changes)."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    if SSL_CERT and SSL_KEY and os.path.exists(SSL_CERT) and os.path.exists(SSL_KEY):
+        ctx.load_cert_chain(SSL_CERT, SSL_KEY)           # user-supplied real cert
+        return ctx
     cert = os.path.join(HERE, "cert.pem")
     key = os.path.join(HERE, "key.pem")
-    if not (os.path.exists(cert) and os.path.exists(key)):
+    have = os.path.exists(cert) and os.path.exists(key)
+    if not have or not _cert_covers(cert, _lan_ip()):    # (re)generate to cover this LAN IP
         from cryptography import x509
         from cryptography.x509.oid import NameOID
         from cryptography.hazmat.primitives import hashes, serialization
@@ -509,7 +1019,7 @@ def _ssl_context():
                .public_key(k.public_key()).serial_number(x509.random_serial_number())
                .not_valid_before(_dt.datetime.utcnow())
                .not_valid_after(_dt.datetime.utcnow() + _dt.timedelta(days=3650))
-               .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), False)
+               .add_extension(x509.SubjectAlternativeName(_san_entries()), False)
                .sign(k, hashes.SHA256()))
         with open(key, "wb") as f:
             f.write(k.private_bytes(serialization.Encoding.PEM,
@@ -517,7 +1027,6 @@ def _ssl_context():
                     serialization.NoEncryption()))
         with open(cert, "wb") as f:
             f.write(crt.public_bytes(serialization.Encoding.PEM))
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(cert, key)
     return ctx
 
@@ -538,19 +1047,21 @@ def _lan_ip():
 def main():
     host = os.environ.get("MILES_HOST", HOST_DEFAULT)
     port = int(os.environ.get("MILES_PORT", str(PORT_DEFAULT)))
-    scheme = "http" if os.environ.get("MILES_HTTP") else "https"
+    scheme = "http" if (os.environ.get("MILES_HTTP") or not HTTPS) else "https"
+    own_cert = bool(SSL_CERT and SSL_KEY and os.path.exists(SSL_CERT) and os.path.exists(SSL_KEY))
     os.makedirs(DOCS_DIR, exist_ok=True)
 
-    print(f"{NAME}: {scheme}://{host}:{port}"
-          + ("" if scheme == "http" else "  (self-signed cert; accept the warning)"))
+    note = "" if scheme == "http" else ("  (own cert)" if own_cert
+                                        else "  (self-signed cert; accept the warning)")
+    print(f"{NAME}: {scheme}://{host}:{port}{note}")
     # When bound to all interfaces, show the address a phone on the same Wi-Fi uses.
     if host in ("0.0.0.0", "::"):
         ip = _lan_ip()
         if ip:
             print(f"{NAME}: on your network at {scheme}://{ip}:{port}")
-        if scheme == "https":
-            print(f"{NAME}: phones need to trust the cert for mic access "
-                  f"(install it, or serve behind a real HTTPS hostname).")
+        if scheme == "https" and not own_cert and ip:
+            print(f"{NAME}: on the phone, accept the warning — or install the cert once "
+                  f"from https://{ip}:{port}/cert (then trust it in Settings) for no warnings.")
 
     if scheme == "http":
         app.run(host=host, port=port, threaded=True)
