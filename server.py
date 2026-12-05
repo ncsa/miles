@@ -43,6 +43,8 @@ NOTES_DIR = os.path.join(HERE, "notes")                  # one plain notes file 
 SOURCES_FILE = os.path.join(DOCS_DIR, ".sources.json")   # maps doc filename -> origin URL
 NOTEMODE_FILE = os.path.join(DOCS_DIR, ".notemode.json")  # docs with "ask after each paragraph" on
 VIDEOS_FILE = os.path.join(DOCS_DIR, ".videos.json")     # YouTube video entries (playable, not read)
+FOLDERS_FILE = os.path.join(DOCS_DIR, ".folders.json")   # item key (filename or yt:/vid:) -> folder name
+FOLDERLIST_FILE = os.path.join(DOCS_DIR, ".folderlist.json")  # folder names that exist (incl. empty ones)
 USERS_FILE = os.environ.get("MILES_USERS", os.path.join(HERE, "users.csv"))
 
 
@@ -103,6 +105,101 @@ def _notes_path(doc_name):
     """Path to the plain notes file for a document (notes/<stem>.md)."""
     stem = secure_filename(os.path.splitext(doc_name)[0]) or "notes"
     return os.path.join(NOTES_DIR, stem + ".md")
+
+
+def _load_folders():
+    """Item key (doc filename, or yt:/vid: video key) -> folder name. One flat level;
+    an item with no entry is 'Unfiled'. Missing/corrupt -> {}."""
+    try:
+        with open(FOLDERS_FILE, encoding="utf-8") as fh:
+            d = json.load(fh)
+            return d if isinstance(d, dict) else {}
+    except Exception:                                    # noqa: BLE001
+        return {}
+
+
+def _write_folders(folders):
+    try:
+        os.makedirs(DOCS_DIR, exist_ok=True)
+        with open(FOLDERS_FILE, "w", encoding="utf-8") as fh:
+            json.dump(folders, fh)
+    except Exception as e:                               # noqa: BLE001
+        print(f"couldn't save folders: {e}", flush=True)
+
+
+def _set_folder(name, folder):
+    """File item `name` under `folder`; a blank/None folder unfiles it. Returns the
+    stored folder name, or None if it ended up Unfiled."""
+    folders = _load_folders()
+    folder = (folder or "").strip()
+    if folder:
+        folders[name] = folder
+    elif folders.pop(name, None) is None:
+        return None                                      # wasn't filed; nothing to write
+    _write_folders(folders)
+    if folder:
+        _add_folder_name(folder)                         # keep the registry in step
+    return folder or None
+
+
+def _clear_folder(name):
+    _set_folder(name, "")
+
+
+def _load_folder_names():
+    """The folders the user has created (a flat list), including empty ones. These persist
+    so an empty folder still shows and can be chosen. Missing/corrupt -> []."""
+    try:
+        with open(FOLDERLIST_FILE, encoding="utf-8") as fh:
+            d = json.load(fh)
+            return [s for s in d if isinstance(s, str) and s.strip()] if isinstance(d, list) else []
+    except Exception:                                    # noqa: BLE001
+        return []
+
+
+def _save_folder_names(names):
+    seen, out = set(), []
+    for n in names:                                      # de-dup, keep first spelling
+        k = n.strip()
+        if k and k.lower() not in seen:
+            seen.add(k.lower())
+            out.append(k)
+    try:
+        os.makedirs(DOCS_DIR, exist_ok=True)
+        with open(FOLDERLIST_FILE, "w", encoding="utf-8") as fh:
+            json.dump(sorted(out, key=str.lower), fh)
+    except Exception as e:                               # noqa: BLE001
+        print(f"couldn't save folder list: {e}", flush=True)
+
+
+def _add_folder_name(name):
+    name = (name or "").strip()
+    if not name:
+        return
+    names = _load_folder_names()
+    if name.lower() not in {n.lower() for n in names}:
+        _save_folder_names(names + [name])
+
+
+def _remove_folder_name(name):
+    """Delete a folder: drop it from the registry and unfile any items that were in it
+    (they become Unfiled — nothing is deleted)."""
+    name = (name or "").strip()
+    _save_folder_names([n for n in _load_folder_names() if n.lower() != name.lower()])
+    folders = _load_folders()
+    kept = {k: v for k, v in folders.items() if (v or "").lower() != name.lower()}
+    if len(kept) != len(folders):
+        _write_folders(kept)
+
+
+def _all_folders():
+    """Sorted union of registered folders and any folder currently in use."""
+    names = {n for n in _load_folder_names()}
+    by_lower = {n.lower(): n for n in names}
+    for v in _load_folders().values():                   # fold in any in use but unregistered
+        if v and v.lower() not in by_lower:
+            by_lower[v.lower()] = v
+    return sorted(by_lower.values(), key=str.lower)
 
 
 # --- Videos (playable tiles, not read-aloud documents) -----------------------
@@ -346,6 +443,7 @@ def list_documents():
     if os.path.isdir(DOCS_DIR):
         sources = _load_sources()
         notemode = _notemode_set()
+        folders = _load_folders()
         for name in sorted(os.listdir(DOCS_DIR)):
             if name.startswith("."):
                 continue
@@ -355,6 +453,7 @@ def list_documents():
                             "title": os.path.splitext(name)[0].replace("_", " "),
                             "source": sources.get(name),
                             "notemode": name in notemode,
+                            "folder": folders.get(name),
                             "has_notes": os.path.isfile(_notes_path(name))})
     return out
 
@@ -610,8 +709,15 @@ def transcribe():
 
 @app.route("/documents")
 def documents():
-    vids = [_video_item(v) for v in _load_videos() if (v.get("video_id") or v.get("url"))]
-    return jsonify({"documents": list_documents() + vids})
+    folders = _load_folders()
+    vids = []
+    for v in _load_videos():
+        if not (v.get("video_id") or v.get("url")):
+            continue
+        item = _video_item(v)
+        item["folder"] = folders.get(item["name"])
+        vids.append(item)
+    return jsonify({"documents": list_documents() + vids, "folders": _all_folders()})
 
 
 @app.route("/document/read", methods=["POST"])
@@ -775,7 +881,9 @@ def document_delete():
     not hard-deleted."""
     name = (request.json or {}).get("name") or ""
     if name.startswith(("yt:", "vid:")):                 # a video entry, not a file
-        return jsonify({"ok": _remove_video(name)})
+        ok = _remove_video(name)
+        _clear_folder(name)
+        return jsonify({"ok": ok})
     path = _safe_doc_path(name)
     if not path:
         return jsonify({"error": "not found"}), 404
@@ -790,6 +898,7 @@ def document_delete():
     os.replace(path, dest)
     _clear_source(os.path.basename(path))
     _set_notemode(os.path.basename(path), False)
+    _clear_folder(os.path.basename(path))
     return jsonify({"ok": True})
 
 
@@ -822,6 +931,39 @@ def document_notemode():
         return jsonify({"error": "not found"}), 404
     on = _set_notemode(doc["name"], bool(body.get("on")))
     return jsonify({"name": doc["name"], "notemode": on})
+
+
+@app.route("/document/folder", methods=["POST"])
+def document_folder():
+    """File a document or video under a folder (blank folder = Unfiled). The tile sends
+    the exact item key (filename or yt:/vid:), so match on that, not a spoken title."""
+    body = request.json or {}
+    name = body.get("name") or ""
+    if name.startswith(("yt:", "vid:")):                 # a video entry
+        if not any(_video_key(v) == name for v in _load_videos()):
+            return jsonify({"error": "not found"}), 404
+    elif not _safe_doc_path(name):                       # a real file
+        return jsonify({"error": "not found"}), 404
+    folder = _set_folder(name, body.get("folder"))
+    return jsonify({"name": name, "folder": folder})
+
+
+@app.route("/folder/create", methods=["POST"])
+def folder_create():
+    """Create an (initially empty) folder so it can be chosen before anything is in it."""
+    name = ((request.json or {}).get("name") or "").strip()
+    if not name:
+        return jsonify({"error": "empty name"}), 400
+    _add_folder_name(name)
+    return jsonify({"folders": _all_folders()})
+
+
+@app.route("/folder/delete", methods=["POST"])
+def folder_delete():
+    """Remove a folder; its items become Unfiled (nothing is deleted)."""
+    name = ((request.json or {}).get("name") or "").strip()
+    _remove_folder_name(name)
+    return jsonify({"folders": _all_folders()})
 
 
 @app.route("/note", methods=["GET"])

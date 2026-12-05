@@ -12,8 +12,10 @@
   html,body { height:100%; }
   body { margin:0; background:var(--bg); color:var(--ink); font-family:var(--font);
          display:flex; flex-direction:column; min-height:100%; }
-  header { padding:16px 20px; font-size:1.3rem; font-weight:700; letter-spacing:.02em; }
+  header { padding:16px 20px; font-size:1.3rem; font-weight:700; letter-spacing:.02em;
+           display:flex; align-items:center; gap:10px; }
   header .dot { color:var(--accent); }
+  header .docbtns { margin-left:auto; font-size:1rem; font-weight:400; letter-spacing:0; }
   main { flex:1; display:flex; flex-direction:column; align-items:center;
          justify-content:center; gap:22px; padding:10px 18px 24px; text-align:center; }
   #talk { width:200px; height:200px; border-radius:50%; border:none; cursor:pointer;
@@ -38,28 +40,37 @@
   #talk.reading { background:radial-gradient(circle at 50% 38%, #34c76a, #1f8a4c);
           box-shadow:0 10px 40px #1f8a4c55; cursor:pointer; }
   .docs { width:100%; max-width:640px; margin-top:6px; }
-  .docshead { display:flex; align-items:center; justify-content:space-between; margin:0 0 8px; }
-  .docs h2 { font-size:.8rem; text-transform:uppercase; letter-spacing:.08em;
-             color:var(--muted); font-weight:700; margin:0; text-align:left; }
   .docbtns { display:flex; gap:8px; }
   .addbtn { background:var(--panel); border:1px solid var(--line); color:var(--ink);
             border-radius:10px; padding:6px 12px; font-size:.85rem; cursor:pointer; }
   .addbtn:active { border-color:var(--accent); }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 12px; }
+  .chip { background:var(--panel); border:1px solid var(--line); color:var(--muted);
+          border-radius:999px; padding:12px 20px; font-size:1.05rem; min-height:48px; cursor:pointer;
+          white-space:nowrap; display:inline-flex; align-items:center; }
+  .chip:active { border-color:var(--accent); }
+  .chip.on { color:var(--ink); border-color:var(--accent); font-weight:600; }
+  .chip.cdel { color:var(--muted); margin-left:auto; }
+  .chip.cdel:active { color:var(--listen); border-color:var(--listen); }
   .docgrid { display:grid; grid-template-columns:repeat(auto-fill,minmax(200px,1fr)); gap:10px; }
   .doc { background:var(--panel); border:1px solid var(--line); border-radius:12px;
          padding:14px 14px; cursor:pointer; text-align:left; font-size:1rem; color:var(--ink);
-         display:flex; align-items:flex-start; gap:10px; }
+         display:flex; flex-direction:column; gap:8px; }
   .doc:active { border-color:var(--accent); }
-  .doc .ic { font-size:1.2rem; line-height:1.3; }
-  .doc .meta { flex:1; min-width:0; display:flex; flex-direction:column; gap:3px; }
-  .doc .name { min-width:0; overflow:hidden; overflow-wrap:anywhere; line-height:1.3;
-               display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
+  .doc .toprow { display:flex; align-items:center; gap:8px; width:100%; }
+  .doc .acts { margin-left:auto; display:flex; align-items:center; gap:4px; }
+  .doc .ic { font-size:1.4rem; line-height:1.2; }
+  .doc .meta { width:100%; min-width:0; display:flex; flex-direction:column; gap:3px; }
+  .doc .name { min-width:0; overflow:hidden; overflow-wrap:anywhere; line-height:1.35;
+               display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; }
   .doc .sub { font-size:.72rem; color:var(--muted); text-decoration:none;
               overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; }
   .doc .sub:hover { color:var(--accent); text-decoration:underline; }
   .doc .nm { color:var(--muted); font-size:1rem; padding:2px 6px; border-radius:8px; opacity:.55; }
   .doc .nm.on { opacity:1; }
   .doc .nt { font-size:1rem; padding:2px 6px; border-radius:8px; }
+  .doc .fd { color:var(--muted); font-size:1rem; padding:2px 6px; border-radius:8px; }
+  .doc .fd:active { color:var(--accent); }
   .doc .del { color:var(--muted); font-size:1rem; padding:2px 8px; border-radius:8px; }
   .doc .del:active { color:var(--listen); }
   .docs .empty { color:var(--muted); font-size:.9rem; text-align:left; }
@@ -82,10 +93,25 @@
   .videowrap iframe, .videowrap video { position:absolute; inset:0; width:100%; height:100%;
                border:0; background:#000; }
   .doc .thumb { width:48px; height:36px; object-fit:cover; border-radius:6px; flex:none; background:#000; }
+  .folderlist { padding:10px; overflow:auto; max-height:70vh; display:flex; flex-direction:column; gap:6px; }
+  .frow { display:flex; gap:6px; align-items:stretch; }
+  .fpick { flex:1; text-align:left; background:var(--panel); border:1px solid var(--line); color:var(--ink);
+           border-radius:10px; padding:11px 14px; font-size:1rem; cursor:pointer; }
+  .fpick:active { border-color:var(--accent); }
+  .fpick.on { border-color:var(--accent); font-weight:600; }
+  .fdel { flex:none; background:var(--panel); border:1px solid var(--line); color:var(--muted);
+          border-radius:10px; padding:0 13px; font-size:1rem; cursor:pointer; }
+  .fdel:active { color:var(--listen); border-color:var(--listen); }
+  .fnew { color:var(--accent); }
 </style>
 </head>
 <body>
-<header>Miles<span class="dot">.</span></header>
+<header><span id="brand">Miles<span class="dot">.</span></span>
+  <div class="docbtns">
+    <button id="newfolder" class="addbtn" type="button">📁 New</button>
+    <button id="addurl" class="addbtn" type="button">🔗 URL</button>
+    <button id="adddoc" class="addbtn" type="button">＋ File</button>
+  </div></header>
 <main>
   <button id="talk">Tap to talk</button>
   <div id="status">Tap the button and speak.</div>
@@ -95,14 +121,8 @@
     <button id="stop">■ Stop</button>
   </div>
   <div class="docs">
-    <div class="docshead">
-      <h2>Documents</h2>
-      <div class="docbtns">
-        <button id="addurl" class="addbtn" type="button">🔗 URL</button>
-        <button id="adddoc" class="addbtn" type="button">＋ File</button>
-      </div>
-    </div>
     <input id="fileinput" type="file" accept=".txt,.md,.markdown,.pdf,.docx" hidden>
+    <div class="chips" id="chips"></div>
     <div class="docgrid" id="docs"></div>
   </div>
 </main>
@@ -128,12 +148,19 @@
     </div>
   </div>
 </div>
+<div id="folderModal" class="modal">
+  <div class="sheet">
+    <div class="sheethead"><span id="folderModalTitle">Move to folder</span>
+      <button id="folderClose" class="x" title="Close">✕</button></div>
+    <div id="folderList" class="folderlist"></div>
+  </div>
+</div>
 <footer id="foot">Miles · voice assistant</footer>
 
 <script>
 const $ = id => document.getElementById(id);
 const talk = $("talk"), statusEl = $("status"), replyEl = $("reply"),
-      youEl = $("you"), stopBtn = $("stop"), docsEl = $("docs");
+      youEl = $("you"), stopBtn = $("stop"), docsEl = $("docs"), chipsEl = $("chips");
 
 let listening = false, busy = false, stopped = false, usingBrowser = false;
 // ---- note-taking while reading a document ----
@@ -698,20 +725,71 @@ talk.onclick = () => {
 stopBtn.onclick = () => { stopped = true; abortListen(); stopPlayback(); reset("Stopped. Tap to talk."); };
 
 // ---------- documents list ----------
+let allDocs = [], allFolders = [], currentFolder = null;   // currentFolder: null=All, UNFILED, or a name
+const UNFILED = "\u0000unfiled", NEWFOLDER = "\u0000new";
+
 async function loadDocuments() {
-  let docs = [];
-  try { docs = (await (await fetch("/documents")).json()).documents || []; } catch (e) {}
-  if (!docs.length) { docsEl.innerHTML = '<div class="empty">No documents yet. Add files to the documents/ folder.</div>'; return; }
+  try {
+    const j = await (await fetch("/documents")).json();
+    allDocs = j.documents || [];
+    allFolders = j.folders || [];
+  } catch (e) { allDocs = []; allFolders = []; }
+  renderDocs();
+}
+
+// Build the folder chip row + the (filtered) tile grid. Chips come from the folder
+// registry (allFolders), so empty folders show too.
+function renderDocs() {
+  const folders = allFolders;
+  const hasUnfiled = allDocs.some(d => !d.folder);
+  // a folder we were viewing may have been deleted — fall back to All
+  if (currentFolder && currentFolder !== UNFILED && !folders.includes(currentFolder)) currentFolder = null;
+
+  chipsEl.innerHTML = "";
+  if (folders.length) {                               // show the row once any folder exists
+    const mk = (label, val) => {
+      const c = document.createElement("button");
+      c.type = "button";
+      c.className = "chip" + (currentFolder === val ? " on" : "");
+      c.textContent = label;
+      c.onclick = () => { currentFolder = val; renderDocs(); };
+      chipsEl.appendChild(c);
+    };
+    mk("All", null);
+    folders.forEach(f => mk("📁 " + f, f));
+    if (hasUnfiled) mk("Unfiled", UNFILED);
+    // When a real folder is selected, offer to delete it right here (works for empty ones too).
+    if (currentFolder && currentFolder !== UNFILED) {
+      const del = document.createElement("button");
+      del.type = "button"; del.className = "chip cdel";
+      del.textContent = "🗑 Delete “" + currentFolder + "”";
+      del.onclick = () => deleteFolder(currentFolder);
+      chipsEl.appendChild(del);
+    }
+  }
+
+  const shown = allDocs.filter(d =>
+    currentFolder === null ? true :
+    currentFolder === UNFILED ? !d.folder : d.folder === currentFolder);
+
   docsEl.innerHTML = "";
-  docs.forEach(d => {
+  if (!shown.length) {
+    docsEl.innerHTML = '<div class="empty">' +
+      (allDocs.length ? "Nothing in this folder yet."
+                      : "No documents yet. Add files to the documents/ folder.") + '</div>';
+    return;
+  }
+  shown.forEach(d => {
     const el = document.createElement("div");
     el.className = "doc";
     if (d.kind === "video") { renderVideoTile(el, d); docsEl.appendChild(el); return; }
-    el.innerHTML = '<span class="ic"></span><span class="meta"><span class="name"></span>'
-                 + '<a class="sub" rel="noopener"></a></span>'
+    el.innerHTML = '<div class="toprow"><span class="ic"></span><span class="acts">'
                  + (d.has_notes ? '<span class="nt" title="View notes">📓</span>' : '')
                  + '<span class="nm" title="Ask for notes after each paragraph"></span>'
-                 + '<span class="del" title="Remove">✕</span>';
+                 + '<span class="fd" title="Move to folder">📁</span>'
+                 + '<span class="del" title="Remove">✕</span></span></div>'
+                 + '<span class="meta"><span class="name"></span>'
+                 + '<a class="sub" rel="noopener"></a></span>';
     el.querySelector(".ic").textContent = d.source ? "🔗" : "📄";
     el.querySelector(".name").textContent = d.title;
     const nt = el.querySelector(".nt");
@@ -720,6 +798,7 @@ async function loadDocuments() {
     nm.textContent = d.notemode ? "🔔" : "🔕";
     nm.classList.toggle("on", !!d.notemode);
     nm.onclick = (e) => { e.stopPropagation(); toggleNoteMode(d.name, nm); };
+    el.querySelector(".fd").onclick = (e) => { e.stopPropagation(); setFolder(d); };
     const sub = el.querySelector(".sub");
     if (d.source) {                                   // a link: open the source directly
       el.title = d.source;
@@ -737,14 +816,100 @@ async function loadDocuments() {
   });
 }
 
+// Move a document/video to a folder, via a picker listing existing folders.
+let folderTarget = null;                               // the item being filed
+
+function setFolder(d) {
+  folderTarget = d;
+  $("folderModalTitle").textContent = "Move “" + d.title + "”";
+  renderFolderList();
+  $("folderModal").classList.add("show");
+}
+function closeFolder() { $("folderModal").classList.remove("show"); folderTarget = null; }
+
+function renderFolderList() {
+  const listEl = $("folderList"), cur = (folderTarget && folderTarget.folder) || "";
+  listEl.innerHTML = "";
+  const row = (label, cls, onPick, onDel) => {
+    const r = document.createElement("div"); r.className = "frow";
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "fpick" + (cls ? " " + cls : "");
+    b.textContent = label; b.onclick = onPick; r.appendChild(b);
+    if (onDel) {
+      const x = document.createElement("button");
+      x.type = "button"; x.className = "fdel"; x.title = "Delete folder"; x.textContent = "🗑";
+      x.onclick = onDel; r.appendChild(x);
+    }
+    listEl.appendChild(r);
+  };
+  row((cur ? "" : "✓ ") + "🚫 Unfiled", cur ? "" : "on", () => chooseFolder(""));
+  allFolders.forEach(f =>
+    row((f === cur ? "✓ " : "") + "📁 " + f, f === cur ? "on" : "",
+        () => chooseFolder(f),
+        () => deleteFolder(f)));
+  row("＋ New folder…", "fnew", () => chooseFolder(NEWFOLDER));
+}
+
+async function chooseFolder(val) {
+  if (!folderTarget) return;
+  let folder;
+  if (val === NEWFOLDER) {
+    const ans = prompt("New folder name:"); if (ans === null) return;
+    folder = ans.trim(); if (!folder) return;
+  } else { folder = val; }
+  const d = folderTarget;
+  try {
+    const r = await fetch("/document/folder", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: d.name, folder }) });
+    const j = await r.json(); if (!r.ok || j.error) throw 0;
+    setStatus(folder ? ("Moved to " + folder + ".") : "Moved to Unfiled.");
+  } catch (e) { setStatus("Couldn't move that."); return; }
+  closeFolder();
+  loadDocuments();
+}
+
+async function deleteFolder(name) {
+  if (!confirm("Delete the “" + name + "” folder? Its items become Unfiled (nothing is deleted).")) return;
+  try {
+    const r = await fetch("/folder/delete", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }) });
+    const j = await r.json(); if (!r.ok || j.error) throw 0;
+    allFolders = j.folders || [];
+    if (currentFolder === name) currentFolder = null;
+    setStatus("Deleted folder " + name + ".");
+  } catch (e) { setStatus("Couldn't delete that folder."); return; }
+  if (folderTarget) renderFolderList();                // refresh the open picker
+  loadDocuments();
+}
+
+async function createFolder() {
+  const ans = prompt("New folder name:"); if (ans === null) return;
+  const name = ans.trim(); if (!name) return;
+  try {
+    const r = await fetch("/folder/create", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }) });
+    const j = await r.json(); if (!r.ok || j.error) throw 0;
+    allFolders = j.folders || [];
+    currentFolder = allFolders.find(f => f.toLowerCase() === name.toLowerCase()) || name;
+    setStatus("Created folder " + name + ".");
+  } catch (e) { setStatus("Couldn't create folder."); return; }
+  loadDocuments();
+}
+
+$("folderClose").onclick = closeFolder;
+$("folderModal").onclick = (e) => { if (e.target.id === "folderModal") closeFolder(); };
+$("newfolder").onclick = createFolder;
+
 // A video tile. YouTube shows a thumbnail + embeds; a direct file URL shows a 🎬 and
 // plays in an HTML5 <video>. Tapping the tile plays here; the link opens the source.
 function renderVideoTile(el, d) {
   el.classList.add("video");
   const isYT = d.provider === "youtube";
-  el.innerHTML = (isYT ? '<img class="thumb" alt="">' : '<span class="ic">🎬</span>')
-               + '<span class="meta"><span class="name"></span><a class="sub" rel="noopener"></a></span>'
-               + '<span class="del" title="Remove">✕</span>';
+  el.innerHTML = '<div class="toprow">'
+               + (isYT ? '<img class="thumb" alt="">' : '<span class="ic">🎬</span>')
+               + '<span class="acts"><span class="fd" title="Move to folder">📁</span>'
+               + '<span class="del" title="Remove">✕</span></span></div>'
+               + '<span class="meta"><span class="name"></span><a class="sub" rel="noopener"></a></span>';
   if (isYT) {
     const img = el.querySelector(".thumb");
     img.src = "https://i.ytimg.com/vi/" + d.video_id + "/mqdefault.jpg";
@@ -758,6 +923,7 @@ function renderVideoTile(el, d) {
   sub.href = d.source || d.src || "#";
   sub.target = "_blank";
   sub.onclick = (e) => e.stopPropagation();              // the link opens the source directly
+  el.querySelector(".fd").onclick = (e) => { e.stopPropagation(); setFolder(d); };
   el.onclick = () => openVideo(d);                       // the tile plays it here
   el.querySelector(".del").onclick = (e) => { e.stopPropagation(); deleteDocument(d.name, d.title); };
 }
@@ -870,7 +1036,7 @@ $("fileinput").onchange = (e) => { const f = e.target.files[0]; e.target.value =
   try {
     const c = await (await fetch("/config")).json();
     if (c.name) {
-      document.querySelector("header").firstChild.textContent = c.name;
+      $("brand").firstChild.textContent = c.name;      // keep the trailing dot span
       $("foot").textContent = c.name + " · voice assistant";
     }
     if (c.stt) sttMode = c.stt;
