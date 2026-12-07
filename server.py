@@ -45,6 +45,7 @@ NOTEMODE_FILE = os.path.join(DOCS_DIR, ".notemode.json")  # docs with "ask after
 VIDEOS_FILE = os.path.join(DOCS_DIR, ".videos.json")     # YouTube video entries (playable, not read)
 FOLDERS_FILE = os.path.join(DOCS_DIR, ".folders.json")   # item key (filename or yt:/vid:) -> folder name
 FOLDERLIST_FILE = os.path.join(DOCS_DIR, ".folderlist.json")  # folder names that exist (incl. empty ones)
+ARCHIVE_FILE = os.path.join(DOCS_DIR, ".archive.json")   # item keys set aside in the Archive (hidden from All)
 USERS_FILE = os.environ.get("MILES_USERS", os.path.join(HERE, "users.csv"))
 
 
@@ -190,6 +191,35 @@ def _remove_folder_name(name):
     kept = {k: v for k, v in folders.items() if (v or "").lower() != name.lower()}
     if len(kept) != len(folders):
         _write_folders(kept)
+
+
+def _load_archive():
+    """Set of item keys (filename or yt:/vid:) that are archived — hidden from All and
+    every folder, visible only under Archive. Missing/corrupt -> set()."""
+    try:
+        with open(ARCHIVE_FILE, encoding="utf-8") as fh:
+            d = json.load(fh)
+            return set(d) if isinstance(d, list) else set()
+    except Exception:                                    # noqa: BLE001
+        return set()
+
+
+def _set_archive(name, on):
+    """Archive or restore item `name`. Archiving also unfiles it (drops it from its
+    folder). Returns True if it is now archived."""
+    names = _load_archive()
+    if on:
+        names.add(name)
+        _clear_folder(name)                              # archived items live only in Archive
+    else:
+        names.discard(name)
+    try:
+        os.makedirs(DOCS_DIR, exist_ok=True)
+        with open(ARCHIVE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(sorted(names), fh)
+    except Exception as e:                               # noqa: BLE001
+        print(f"couldn't save archive for {name}: {e}", flush=True)
+    return name in names
 
 
 def _all_folders():
@@ -444,6 +474,7 @@ def list_documents():
         sources = _load_sources()
         notemode = _notemode_set()
         folders = _load_folders()
+        archive = _load_archive()
         for name in sorted(os.listdir(DOCS_DIR)):
             if name.startswith("."):
                 continue
@@ -454,6 +485,7 @@ def list_documents():
                             "source": sources.get(name),
                             "notemode": name in notemode,
                             "folder": folders.get(name),
+                            "archived": name in archive,
                             "has_notes": os.path.isfile(_notes_path(name))})
     return out
 
@@ -710,12 +742,14 @@ def transcribe():
 @app.route("/documents")
 def documents():
     folders = _load_folders()
+    archive = _load_archive()
     vids = []
     for v in _load_videos():
         if not (v.get("video_id") or v.get("url")):
             continue
         item = _video_item(v)
         item["folder"] = folders.get(item["name"])
+        item["archived"] = item["name"] in archive
         vids.append(item)
     return jsonify({"documents": list_documents() + vids, "folders": _all_folders()})
 
@@ -883,6 +917,7 @@ def document_delete():
     if name.startswith(("yt:", "vid:")):                 # a video entry, not a file
         ok = _remove_video(name)
         _clear_folder(name)
+        _set_archive(name, False)
         return jsonify({"ok": ok})
     path = _safe_doc_path(name)
     if not path:
@@ -899,6 +934,7 @@ def document_delete():
     _clear_source(os.path.basename(path))
     _set_notemode(os.path.basename(path), False)
     _clear_folder(os.path.basename(path))
+    _set_archive(os.path.basename(path), False)
     return jsonify({"ok": True})
 
 
@@ -946,6 +982,21 @@ def document_folder():
         return jsonify({"error": "not found"}), 404
     folder = _set_folder(name, body.get("folder"))
     return jsonify({"name": name, "folder": folder})
+
+
+@app.route("/document/archive", methods=["POST"])
+def document_archive():
+    """Archive a document/video (hidden from All and every folder, kept in Archive) or
+    restore it. The tile sends the exact item key (filename or yt:/vid:)."""
+    body = request.json or {}
+    name = body.get("name") or ""
+    if name.startswith(("yt:", "vid:")):
+        if not any(_video_key(v) == name for v in _load_videos()):
+            return jsonify({"error": "not found"}), 404
+    elif not _safe_doc_path(name):
+        return jsonify({"error": "not found"}), 404
+    archived = _set_archive(name, bool(body.get("on", True)))
+    return jsonify({"name": name, "archived": archived})
 
 
 @app.route("/folder/create", methods=["POST"])

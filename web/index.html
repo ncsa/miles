@@ -71,6 +71,7 @@
   .doc .nt { font-size:1rem; padding:2px 6px; border-radius:8px; }
   .doc .fd { color:var(--muted); font-size:1rem; padding:2px 6px; border-radius:8px; }
   .doc .fd:active { color:var(--accent); }
+  .doc .ar { font-size:1rem; padding:2px 6px; border-radius:8px; }
   .doc .del { color:var(--muted); font-size:1rem; padding:2px 8px; border-radius:8px; }
   .doc .del:active { color:var(--listen); }
   .docs .empty { color:var(--muted); font-size:.9rem; text-align:left; }
@@ -725,8 +726,8 @@ talk.onclick = () => {
 stopBtn.onclick = () => { stopped = true; abortListen(); stopPlayback(); reset("Stopped. Tap to talk."); };
 
 // ---------- documents list ----------
-let allDocs = [], allFolders = [], currentFolder = null;   // currentFolder: null=All, UNFILED, or a name
-const UNFILED = "\u0000unfiled", NEWFOLDER = "\u0000new";
+let allDocs = [], allFolders = [], currentFolder = null;   // null=All, UNFILED, ARCHIVE, or a folder name
+const UNFILED = "\u0000unfiled", NEWFOLDER = "\u0000new", ARCHIVE = "\u0000archive";
 
 async function loadDocuments() {
   try {
@@ -741,12 +742,15 @@ async function loadDocuments() {
 // registry (allFolders), so empty folders show too.
 function renderDocs() {
   const folders = allFolders;
-  const hasUnfiled = allDocs.some(d => !d.folder);
+  const hasUnfiled = allDocs.some(d => !d.archived && !d.folder);
+  const hasArchived = allDocs.some(d => d.archived);
   // a folder we were viewing may have been deleted — fall back to All
-  if (currentFolder && currentFolder !== UNFILED && !folders.includes(currentFolder)) currentFolder = null;
+  if (currentFolder && currentFolder !== UNFILED && currentFolder !== ARCHIVE
+      && !folders.includes(currentFolder)) currentFolder = null;
+  if (currentFolder === ARCHIVE && !hasArchived) currentFolder = null;   // archive emptied out
 
   chipsEl.innerHTML = "";
-  if (folders.length) {                               // show the row once any folder exists
+  if (folders.length || hasArchived) {                // show the row once any folder/archive exists
     const mk = (label, val) => {
       const c = document.createElement("button");
       c.type = "button";
@@ -758,8 +762,9 @@ function renderDocs() {
     mk("All", null);
     folders.forEach(f => mk("📁 " + f, f));
     if (hasUnfiled) mk("Unfiled", UNFILED);
+    if (hasArchived) mk("🗃 Archive", ARCHIVE);
     // When a real folder is selected, offer to delete it right here (works for empty ones too).
-    if (currentFolder && currentFolder !== UNFILED) {
+    if (currentFolder && currentFolder !== UNFILED && currentFolder !== ARCHIVE) {
       const del = document.createElement("button");
       del.type = "button"; del.className = "chip cdel";
       del.textContent = "🗑 Delete “" + currentFolder + "”";
@@ -769,14 +774,17 @@ function renderDocs() {
   }
 
   const shown = allDocs.filter(d =>
+    currentFolder === ARCHIVE ? d.archived :
+    d.archived ? false :                              // archived items hide everywhere but Archive
     currentFolder === null ? true :
     currentFolder === UNFILED ? !d.folder : d.folder === currentFolder);
 
   docsEl.innerHTML = "";
   if (!shown.length) {
     docsEl.innerHTML = '<div class="empty">' +
-      (allDocs.length ? "Nothing in this folder yet."
-                      : "No documents yet. Add files to the documents/ folder.") + '</div>';
+      (currentFolder === ARCHIVE ? "Archive is empty."
+       : allDocs.length ? "Nothing in this folder yet."
+                        : "No documents yet. Add files to the documents/ folder.") + '</div>';
     return;
   }
   shown.forEach(d => {
@@ -785,8 +793,10 @@ function renderDocs() {
     if (d.kind === "video") { renderVideoTile(el, d); docsEl.appendChild(el); return; }
     el.innerHTML = '<div class="toprow"><span class="ic"></span><span class="acts">'
                  + (d.has_notes ? '<span class="nt" title="View notes">📓</span>' : '')
-                 + '<span class="nm" title="Ask for notes after each paragraph"></span>'
-                 + '<span class="fd" title="Move to folder">📁</span>'
+                 + (d.archived ? '' : '<span class="nm" title="Ask for notes after each paragraph"></span>'
+                                    + '<span class="fd" title="Move to folder">📁</span>')
+                 + '<span class="ar" title="' + (d.archived ? 'Restore from archive' : 'Archive') + '">'
+                 + (d.archived ? '♻️' : '🗃') + '</span>'
                  + '<span class="del" title="Remove">✕</span></span></div>'
                  + '<span class="meta"><span class="name"></span>'
                  + '<a class="sub" rel="noopener"></a></span>';
@@ -795,10 +805,14 @@ function renderDocs() {
     const nt = el.querySelector(".nt");
     if (nt) nt.onclick = (e) => { e.stopPropagation(); openNotes(d.name, d.title); };
     const nm = el.querySelector(".nm");
-    nm.textContent = d.notemode ? "🔔" : "🔕";
-    nm.classList.toggle("on", !!d.notemode);
-    nm.onclick = (e) => { e.stopPropagation(); toggleNoteMode(d.name, nm); };
-    el.querySelector(".fd").onclick = (e) => { e.stopPropagation(); setFolder(d); };
+    if (nm) {
+      nm.textContent = d.notemode ? "🔔" : "🔕";
+      nm.classList.toggle("on", !!d.notemode);
+      nm.onclick = (e) => { e.stopPropagation(); toggleNoteMode(d.name, nm); };
+    }
+    const fd = el.querySelector(".fd");
+    if (fd) fd.onclick = (e) => { e.stopPropagation(); setFolder(d); };
+    el.querySelector(".ar").onclick = (e) => { e.stopPropagation(); toggleArchive(d); };
     const sub = el.querySelector(".sub");
     if (d.source) {                                   // a link: open the source directly
       el.title = d.source;
@@ -907,7 +921,10 @@ function renderVideoTile(el, d) {
   const isYT = d.provider === "youtube";
   el.innerHTML = '<div class="toprow">'
                + (isYT ? '<img class="thumb" alt="">' : '<span class="ic">🎬</span>')
-               + '<span class="acts"><span class="fd" title="Move to folder">📁</span>'
+               + '<span class="acts">'
+               + (d.archived ? '' : '<span class="fd" title="Move to folder">📁</span>')
+               + '<span class="ar" title="' + (d.archived ? 'Restore from archive' : 'Archive') + '">'
+               + (d.archived ? '♻️' : '🗃') + '</span>'
                + '<span class="del" title="Remove">✕</span></span></div>'
                + '<span class="meta"><span class="name"></span><a class="sub" rel="noopener"></a></span>';
   if (isYT) {
@@ -923,7 +940,9 @@ function renderVideoTile(el, d) {
   sub.href = d.source || d.src || "#";
   sub.target = "_blank";
   sub.onclick = (e) => e.stopPropagation();              // the link opens the source directly
-  el.querySelector(".fd").onclick = (e) => { e.stopPropagation(); setFolder(d); };
+  const fd = el.querySelector(".fd");
+  if (fd) fd.onclick = (e) => { e.stopPropagation(); setFolder(d); };
+  el.querySelector(".ar").onclick = (e) => { e.stopPropagation(); toggleArchive(d); };
   el.onclick = () => openVideo(d);                       // the tile plays it here
   el.querySelector(".del").onclick = (e) => { e.stopPropagation(); deleteDocument(d.name, d.title); };
 }
@@ -998,6 +1017,18 @@ async function deleteDocument(name, title) {
     if (!r.ok) throw 0;
   } catch (e) { setStatus("Couldn't remove that document."); return; }
   setStatus("Removed " + title + ".");
+  loadDocuments();
+}
+
+// Archive (set aside, hidden from All and folders) or restore a document/video.
+async function toggleArchive(d) {
+  const on = !d.archived;
+  try {
+    const r = await fetch("/document/archive", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: d.name, on }) });
+    const j = await r.json(); if (!r.ok || j.error) throw 0;
+    setStatus(on ? ("Archived " + d.title + ".") : ("Restored " + d.title + "."));
+  } catch (e) { setStatus("Couldn't archive that."); return; }
   loadDocuments();
 }
 
