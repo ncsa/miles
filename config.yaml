@@ -54,6 +54,12 @@ voice:
 # paragraph is split on sentence boundaries. Raise it to keep long paragraphs whole.
 chunk_chars: 900
 
+# Voice notes. When on, every note (from any document) is appended to one shared file
+# — notes/All Notes.md — with each entry headed by the document name and a timestamp.
+# When off, each document keeps its own notes/<name>.md file. This is the default; it's
+# also toggleable live from the app (📓 Notes → "Combine all notes into one file").
+global_notes: true
+
 # Miles's persona / behavior. Tuned for hands-free use: short, spoken, no formatting.
 system_prompt: >
   You are Miles, a hands-free voice assistant. The user is often driving, so keep

@@ -108,6 +108,34 @@ def _notes_path(doc_name):
     return os.path.join(NOTES_DIR, stem + ".md")
 
 
+def _load_prefs():
+    """Runtime UI preferences (persisted, override config defaults). Missing/corrupt -> {}."""
+    try:
+        with open(PREFS_FILE, encoding="utf-8") as fh:
+            d = json.load(fh)
+            return d if isinstance(d, dict) else {}
+    except Exception:                                    # noqa: BLE001
+        return {}
+
+
+def _set_pref(key, value):
+    prefs = _load_prefs()
+    prefs[key] = value
+    try:
+        os.makedirs(DOCS_DIR, exist_ok=True)
+        with open(PREFS_FILE, "w", encoding="utf-8") as fh:
+            json.dump(prefs, fh)
+    except Exception as e:                               # noqa: BLE001
+        print(f"couldn't save pref {key}: {e}", flush=True)
+
+
+def _global_notes_on():
+    """Whether notes go to one shared file (True) or per-document files. The saved pref
+    wins; otherwise the config default (on unless config says otherwise)."""
+    v = _load_prefs().get("global_notes")
+    return GLOBAL_NOTES_DEFAULT if v is None else bool(v)
+
+
 def _load_folders():
     """Item key (doc filename, or yt:/vid: video key) -> folder name. One flat level;
     an item with no entry is 'Unfiled'. Missing/corrupt -> {}."""
@@ -431,6 +459,10 @@ AUDIO_CACHE_MAX = int(CONFIG.get("audio_cache_max", 400))   # keep most-recent N
 # Read-aloud chunk size (characters). TTS is requested per chunk so playback can
 # start quickly and be stopped between chunks.
 CHUNK_CHARS = int(CONFIG.get("chunk_chars", 900))
+GLOBAL_NOTES_DEFAULT = bool(CONFIG.get("global_notes", True))   # one shared notes file (vs per-document)
+GLOBAL_NOTES_FILE = os.path.join(NOTES_DIR, "All Notes.md")
+GLOBAL_NOTES_NAME = "__global__"                               # sentinel the viewer uses for the shared file
+PREFS_FILE = os.path.join(DOCS_DIR, ".prefs.json")             # runtime UI preferences (overrides config)
 
 SYSTEM_PROMPT = CONFIG.get("system_prompt") or (
     f"You are {NAME}, a hands-free voice assistant. The user is often driving, so "
@@ -702,7 +734,16 @@ def index():
 
 @app.route("/config")
 def config():
-    return jsonify({"name": NAME, "stt": STT_MODE, "silence_ms": SILENCE_MS})
+    return jsonify({"name": NAME, "stt": STT_MODE, "silence_ms": SILENCE_MS,
+                    "global_notes": _global_notes_on()})
+
+
+@app.route("/notes/mode", methods=["POST"])
+def notes_mode():
+    """Select where notes are saved: one shared file (global) or one per document."""
+    on = bool((request.json or {}).get("global"))
+    _set_pref("global_notes", on)
+    return jsonify({"global_notes": on})
 
 
 def _stt_elevenlabs(data):
@@ -1019,10 +1060,14 @@ def folder_delete():
 
 @app.route("/note", methods=["GET"])
 def get_note():
-    """Return a document's saved notes (text), or download them, or 404 if none."""
-    doc = match_document(request.args.get("name") or "")
-    name = doc["name"] if doc else (request.args.get("name") or "")
-    path = _notes_path(name)
+    """Return saved notes (text), or download them, or 404 if none. name=__global__
+    returns the shared notes file."""
+    arg = request.args.get("name") or ""
+    if arg == GLOBAL_NOTES_NAME:
+        path = GLOBAL_NOTES_FILE
+    else:
+        doc = match_document(arg)
+        path = _notes_path(doc["name"] if doc else arg)
     if not os.path.isfile(path):
         return jsonify({"error": "no notes"}), 404
     if request.args.get("download"):
@@ -1041,25 +1086,28 @@ def add_note():
     doc = match_document(body.get("name") or body.get("title") or "")
     title = (doc["title"] if doc else (body.get("title") or "document"))
     doc_name = doc["name"] if doc else (body.get("name") or "document")
-    path = _notes_path(doc_name)
     near = (body.get("block_text") or "").strip().replace("\n", " ")
     if len(near) > 90:
         near = near[:90].rsplit(" ", 1)[0] + "…"
     stamp = time.strftime("%Y-%m-%d %H:%M")
+    glob = _global_notes_on()
+    # Global mode: one shared file, each note headed by the document name + timestamp.
+    # Per-document mode: one file per doc, each note headed by the timestamp.
+    path = GLOBAL_NOTES_FILE if glob else _notes_path(doc_name)
     try:
         os.makedirs(NOTES_DIR, exist_ok=True)
         new = not os.path.exists(path)
         with open(path, "a", encoding="utf-8") as fh:
             if new:
-                fh.write(f"# Notes — {title}\n\n")
-            fh.write(f"## {stamp}\n")
+                fh.write("# Notes\n\n" if glob else f"# Notes — {title}\n\n")
+            fh.write(f"## {title} — {stamp}\n" if glob else f"## {stamp}\n")
             if near:
                 fh.write(f"> {near}\n\n")
             fh.write(note + "\n\n")
     except Exception as e:                               # noqa: BLE001
         print(f"note save failed: {e}", flush=True)
         return jsonify({"error": "couldn't save note"}), 500
-    return jsonify({"ok": True, "file": os.path.basename(path)})
+    return jsonify({"ok": True, "file": os.path.basename(path), "global": glob})
 
 
 @app.route("/ask", methods=["POST"])

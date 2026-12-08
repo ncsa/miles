@@ -15,7 +15,8 @@
   header { padding:16px 20px; font-size:1.3rem; font-weight:700; letter-spacing:.02em;
            display:flex; align-items:center; gap:10px; }
   header .dot { color:var(--accent); }
-  header .docbtns { margin-left:auto; font-size:1rem; font-weight:400; letter-spacing:0; }
+  header .docbtns { margin-left:auto; font-size:1rem; font-weight:400; letter-spacing:0;
+                    flex-wrap:wrap; justify-content:flex-end; }
   main { flex:1; display:flex; flex-direction:column; align-items:center;
          justify-content:center; gap:22px; padding:10px 18px 24px; text-align:center; }
   #talk { width:200px; height:200px; border-radius:50%; border:none; cursor:pointer;
@@ -88,6 +89,9 @@
                font:inherit; font-size:.95rem; line-height:1.5; color:var(--ink); flex:1; }
   .sheetbtns { display:flex; gap:10px; padding:12px 16px; border-top:1px solid var(--line); }
   .sheetbtns .addbtn { text-decoration:none; }
+  .notetoggle { margin-left:auto; display:flex; align-items:center; gap:7px; font-size:.85rem;
+                color:var(--muted); cursor:pointer; white-space:nowrap; }
+  .notetoggle input { width:18px; height:18px; }
   .vsheet { max-width:760px; }
   .videowrap { position:relative; width:100%; padding-top:56.25%; background:#000;
                border-bottom-left-radius:16px; border-bottom-right-radius:16px; overflow:hidden; }
@@ -109,6 +113,7 @@
 <body>
 <header><span id="brand">Miles<span class="dot">.</span></span>
   <div class="docbtns">
+    <button id="globalnotes" class="addbtn" type="button">📓 Notes</button>
     <button id="newfolder" class="addbtn" type="button">📁 New</button>
     <button id="addurl" class="addbtn" type="button">🔗 URL</button>
     <button id="adddoc" class="addbtn" type="button">＋ File</button>
@@ -135,6 +140,8 @@
     <div class="sheetbtns">
       <button id="notesRead" class="addbtn" type="button">🔊 Read aloud</button>
       <a id="notesDownload" class="addbtn" download>⬇ Download</a>
+      <label class="notetoggle" title="Save every note to one shared file (headed by document name + time)">
+        <input type="checkbox" id="notesGlobal"> One shared notes file</label>
     </div>
   </div>
 </div>
@@ -727,7 +734,9 @@ stopBtn.onclick = () => { stopped = true; abortListen(); stopPlayback(); reset("
 
 // ---------- documents list ----------
 let allDocs = [], allFolders = [], currentFolder = null;   // null=All, UNFILED, ARCHIVE, or a folder name
+let globalNotes = true;                                    // notes go to one shared file (set from /config)
 const UNFILED = "\u0000unfiled", NEWFOLDER = "\u0000new", ARCHIVE = "\u0000archive";
+const GLOBAL_NOTES = "__global__";                         // sentinel the server maps to the shared file
 
 async function loadDocuments() {
   try {
@@ -973,18 +982,41 @@ $("videoModal").onclick = (e) => { if (e.target.id === "videoModal") closeVideo(
 
 // Show a document's saved notes in an overlay (view / read aloud / download).
 async function openNotes(name, title) {
+  const isGlobal = name === GLOBAL_NOTES;
   let j;
   try {
     const r = await fetch("/note?name=" + encodeURIComponent(name));
     if (!r.ok) throw 0;
     j = await r.json();
-  } catch (e) { setStatus("No notes for that document yet."); return; }
-  $("notesTitle").textContent = "Notes — " + title;
-  $("notesBody").textContent = j.text || "";
+  } catch (e) {
+    // Still open the sheet for the shared file so the toggle is reachable even when empty.
+    if (!isGlobal) { setStatus("No notes for that document yet."); return; }
+    j = { text: "" };
+  }
+  $("notesTitle").textContent = isGlobal ? "All notes" : ("Notes — " + title);
+  $("notesBody").textContent = j.text || (isGlobal ? "No notes saved yet." : "");
   $("notesDownload").href = "/note?download=1&name=" + encodeURIComponent(name);
+  $("notesGlobal").checked = globalNotes;
   $("notesModal").classList.add("show");
 }
+function openGlobalNotes() { openNotes(GLOBAL_NOTES, ""); }
+
+// Switch where notes are saved: one shared file (global) or one per document.
+async function toggleGlobalNotes() {
+  const on = $("notesGlobal").checked;
+  try {
+    const r = await fetch("/notes/mode", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ global: on }) });
+    const j = await r.json(); if (!r.ok || j.error) throw 0;
+    globalNotes = !!j.global_notes;
+    $("notesGlobal").checked = globalNotes;
+    setStatus(globalNotes ? "Notes now go to one shared file." : "Notes now saved per document.");
+    loadDocuments();                                    // per-doc 📓 indicators depend on the mode
+  } catch (e) { $("notesGlobal").checked = globalNotes; setStatus("Couldn't change that setting."); }
+}
 function closeNotes() { $("notesModal").classList.remove("show"); }
+$("globalnotes").onclick = openGlobalNotes;
+$("notesGlobal").onchange = toggleGlobalNotes;
 $("notesClose").onclick = closeNotes;
 $("notesModal").onclick = (e) => { if (e.target.id === "notesModal") closeNotes(); };
 $("notesRead").onclick = () => {
@@ -1072,6 +1104,7 @@ $("fileinput").onchange = (e) => { const f = e.target.files[0]; e.target.value =
     }
     if (c.stt) sttMode = c.stt;
     if (Number(c.silence_ms) > 0) SILENCE_AFTER_SPEECH = Number(c.silence_ms);
+    if (typeof c.global_notes === "boolean") globalNotes = c.global_notes;
   } catch (e) {}
   // Firefox/Safari can't do speech recognition; in auto mode there's no working
   // path, so flag it up front and disable the button rather than hang on tap.
