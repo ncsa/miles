@@ -85,8 +85,20 @@
   .sheethead { display:flex; align-items:center; justify-content:space-between; gap:10px;
                padding:14px 16px; border-bottom:1px solid var(--line); font-weight:600; }
   .sheethead .x { background:none; border:none; color:var(--muted); font-size:1.1rem; cursor:pointer; }
-  .notesbody { margin:0; padding:16px; overflow:auto; white-space:pre-wrap; word-break:break-word;
-               font:inherit; font-size:.95rem; line-height:1.5; color:var(--ink); flex:1; }
+  .notesbody { margin:0; padding:16px; overflow:auto; word-break:break-word;
+               font:inherit; font-size:.95rem; line-height:1.5; color:var(--ink); flex:1;
+               display:flex; flex-direction:column; gap:12px; }
+  .note { border:1px solid var(--line); border-radius:12px; padding:10px 12px;
+          display:flex; flex-direction:column; gap:6px; }
+  .notehd { display:flex; align-items:flex-start; gap:8px; }
+  .noteh { flex:1; min-width:0; font-size:.8rem; font-weight:600; color:var(--muted); }
+  .notedel { flex:none; background:none; border:none; color:var(--muted); font-size:1rem;
+             padding:0 4px; cursor:pointer; line-height:1; }
+  .notedel:active { color:var(--listen); }
+  .notectx { font-size:.82rem; color:var(--muted); border-left:2px solid var(--line);
+             padding-left:8px; }
+  .notetext { white-space:pre-wrap; }
+  .noteempty { color:var(--muted); }
   .sheetbtns { display:flex; gap:10px; padding:12px 16px; border-top:1px solid var(--line); }
   .sheetbtns .addbtn { text-decoration:none; }
   .notetoggle { margin-left:auto; display:flex; align-items:center; gap:7px; font-size:.85rem;
@@ -136,7 +148,7 @@
   <div class="sheet">
     <div class="sheethead"><span id="notesTitle">Notes</span>
       <button id="notesClose" class="x" title="Close">✕</button></div>
-    <pre id="notesBody" class="notesbody"></pre>
+    <div id="notesBody" class="notesbody"></div>
     <div class="sheetbtns">
       <button id="notesRead" class="addbtn" type="button">🔊 Read aloud</button>
       <a id="notesDownload" class="addbtn" download>⬇ Download</a>
@@ -981,25 +993,65 @@ $("videoClose").onclick = closeVideo;
 $("videoModal").onclick = (e) => { if (e.target.id === "videoModal") closeVideo(); };
 
 // Show a document's saved notes in an overlay (view / read aloud / download).
+let notesName = "", notesTitleText = "", notesItems = [];
+
 async function openNotes(name, title) {
-  const isGlobal = name === GLOBAL_NOTES;
-  let j;
-  try {
-    const r = await fetch("/note?name=" + encodeURIComponent(name));
-    if (!r.ok) throw 0;
-    j = await r.json();
-  } catch (e) {
-    // Still open the sheet for the shared file so the toggle is reachable even when empty.
-    if (!isGlobal) { setStatus("No notes for that document yet."); return; }
-    j = { text: "" };
-  }
-  $("notesTitle").textContent = isGlobal ? "All notes" : ("Notes — " + title);
-  $("notesBody").textContent = j.text || (isGlobal ? "No notes saved yet." : "");
-  $("notesDownload").href = "/note?download=1&name=" + encodeURIComponent(name);
+  notesName = name;
+  notesTitleText = (name === GLOBAL_NOTES) ? "All notes" : ("Notes — " + title);
   $("notesGlobal").checked = globalNotes;
   $("notesModal").classList.add("show");
+  await refreshNotes();
 }
 function openGlobalNotes() { openNotes(GLOBAL_NOTES, ""); }
+
+async function refreshNotes() {
+  let j = null;
+  try {
+    const r = await fetch("/note?name=" + encodeURIComponent(notesName));
+    if (r.ok) j = await r.json();
+  } catch (e) {}
+  notesItems = (j && j.items) || [];
+  $("notesTitle").textContent = notesTitleText;
+  $("notesDownload").href = "/note?download=1&name=" + encodeURIComponent(notesName);
+  $("notesDownload").style.display = notesItems.length ? "" : "none";
+  renderNotes();
+}
+
+function renderNotes() {
+  const body = $("notesBody");
+  body.innerHTML = "";
+  if (!notesItems.length) {
+    body.innerHTML = '<div class="noteempty">No notes saved yet.</div>';
+    return;
+  }
+  notesItems.forEach(it => {
+    const el = document.createElement("div");
+    el.className = "note";
+    el.innerHTML = '<div class="notehd"><span class="noteh"></span>'
+                 + '<button class="notedel" type="button" title="Delete this note">🗑</button></div>'
+                 + (it.context ? '<div class="notectx"></div>' : '')
+                 + '<div class="notetext"></div>';
+    el.querySelector(".noteh").textContent = it.heading;
+    if (it.context) el.querySelector(".notectx").textContent = it.context;
+    el.querySelector(".notetext").textContent = it.text;
+    el.querySelector(".notedel").onclick = () => deleteNote(it.index);
+    body.appendChild(el);
+  });
+}
+
+async function deleteNote(index) {
+  if (!confirm("Delete this note? This can't be undone.")) return;
+  try {
+    const r = await fetch("/note/delete", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: notesName, index }) });
+    const j = await r.json(); if (!r.ok || j.error) throw 0;
+    notesItems = j.items || [];
+    renderNotes();
+    $("notesDownload").style.display = notesItems.length ? "" : "none";
+    setStatus("Note deleted.");
+  } catch (e) { setStatus("Couldn't delete that note."); return; }
+  loadDocuments();                                      // a per-doc 📓 indicator may clear
+}
 
 // Switch where notes are saved: one shared file (global) or one per document.
 async function toggleGlobalNotes() {
@@ -1020,9 +1072,8 @@ $("notesGlobal").onchange = toggleGlobalNotes;
 $("notesClose").onclick = closeNotes;
 $("notesModal").onclick = (e) => { if (e.target.id === "notesModal") closeNotes(); };
 $("notesRead").onclick = () => {
-  const items = ($("notesBody").textContent || "").split(/\n/).map(l => l.trim())
-    .filter(l => l && !l.startsWith("#") && !l.startsWith(">"))   // skip headings/timestamps/context
-    .map(l => ({ text: l, cache: false }));
+  const items = notesItems.map(it => (it.text || "").trim())
+    .filter(Boolean).map(t => ({ text: t, cache: false }));
   if (!items.length) { setStatus("Nothing to read."); return; }
   unlockAudio(); closeNotes();
   (async () => { busyUI("Reading notes…"); await speakQueue(items); reset("Tap to talk."); })();

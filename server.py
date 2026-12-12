@@ -1058,22 +1058,102 @@ def folder_delete():
     return jsonify({"folders": _all_folders()})
 
 
+def _notes_file_for(arg):
+    """Resolve a /note name argument to a notes file path (shared file for the sentinel,
+    else the matched document's per-doc file)."""
+    if arg == GLOBAL_NOTES_NAME:
+        return GLOBAL_NOTES_FILE
+    doc = match_document(arg)
+    return _notes_path(doc["name"] if doc else arg)
+
+
+def _parse_note_blocks(text):
+    """Split a notes file into (title_header, [note_blocks]). A note block runs from a
+    '## ' heading line up to (but not including) the next '## ' or EOF; the leading
+    '# ...' title and any blank lines before the first note are the header."""
+    header, blocks, cur = "", [], None
+    for ln in text.splitlines(keepends=True):
+        if ln.startswith("## "):
+            if cur is not None:
+                blocks.append(cur)
+            cur = ln
+        elif cur is None:                                # still in the header/preamble
+            header += ln
+        else:
+            cur += ln
+    if cur is not None:
+        blocks.append(cur)
+    return header, blocks
+
+
+def _note_items(path):
+    """Parse a notes file into display items: [{index, heading, context, text}]."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    _, blocks = _parse_note_blocks(text)
+    items = []
+    for i, b in enumerate(blocks):
+        lines = b.splitlines()
+        heading = lines[0][3:].strip() if lines else ""  # drop the '## '
+        context, body = "", []
+        for ln in lines[1:]:
+            if ln.startswith("> ") and not body and not context:
+                context = ln[2:].strip()
+            else:
+                body.append(ln)
+        items.append({"index": i, "heading": heading, "context": context,
+                      "text": "\n".join(body).strip()})
+    return items
+
+
+def _delete_note_block(path, index):
+    """Remove the note at `index` and rewrite the file (deleting it if no notes remain).
+    Returns True if a note was removed."""
+    with open(path, encoding="utf-8") as fh:
+        header, blocks = _parse_note_blocks(fh.read())
+    if index < 0 or index >= len(blocks):
+        return False
+    del blocks[index]
+    if blocks:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(header + "".join(blocks))
+    else:
+        os.remove(path)                                  # last note gone — clear the file
+    return True
+
+
 @app.route("/note", methods=["GET"])
 def get_note():
-    """Return saved notes (text), or download them, or 404 if none. name=__global__
-    returns the shared notes file."""
+    """Return saved notes (full text + parsed items), or download them, or 404 if none.
+    name=__global__ returns the shared notes file."""
     arg = request.args.get("name") or ""
-    if arg == GLOBAL_NOTES_NAME:
-        path = GLOBAL_NOTES_FILE
-    else:
-        doc = match_document(arg)
-        path = _notes_path(doc["name"] if doc else arg)
+    path = _notes_file_for(arg)
     if not os.path.isfile(path):
         return jsonify({"error": "no notes"}), 404
     if request.args.get("download"):
         return send_from_directory(NOTES_DIR, os.path.basename(path), as_attachment=True)
     with open(path, encoding="utf-8") as fh:
-        return jsonify({"text": fh.read(), "file": os.path.basename(path)})
+        return jsonify({"text": fh.read(), "file": os.path.basename(path),
+                        "items": _note_items(path)})
+
+
+@app.route("/note/delete", methods=["POST"])
+def note_delete():
+    """Delete one note (by index) from a notes file; works for the shared or a per-doc file."""
+    body = request.json or {}
+    try:
+        index = int(body.get("index"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "bad index"}), 400
+    path = _notes_file_for(body.get("name") or "")
+    if not os.path.isfile(path):
+        return jsonify({"error": "no notes"}), 404
+    if not _delete_note_block(path, index):
+        return jsonify({"error": "note not found"}), 404
+    return jsonify({"ok": True, "items": _note_items(path)})
 
 
 @app.route("/note", methods=["POST"])
