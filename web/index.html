@@ -34,9 +34,10 @@
   #reply { max-width:640px; font-size:1.15rem; line-height:1.5; min-height:1.4em; }
   #you { color:var(--muted); font-size:.95rem; max-width:640px; min-height:1.2em; }
   .readctl { display:flex; gap:10px; align-items:center; }
-  #stop { display:none; border:1px solid var(--line); background:var(--panel); color:var(--ink);
+  #stop, #pause { display:none; border:1px solid var(--line); background:var(--panel); color:var(--ink);
           font:inherit; font-size:1rem; padding:11px 22px; border-radius:11px; cursor:pointer; }
-  #stop.show { display:inline-block; }
+  #stop.show, #pause.show { display:inline-block; }
+  #pause.paused { background:#1f8a4c; border-color:#1f8a4c; color:#fff; }
   /* While reading, the big button is the Note trigger — green and tappable. */
   #talk.reading { background:radial-gradient(circle at 50% 38%, #34c76a, #1f8a4c);
           box-shadow:0 10px 40px #1f8a4c55; cursor:pointer; }
@@ -136,6 +137,7 @@
   <div id="you"></div>
   <div id="reply"></div>
   <div class="readctl">
+    <button id="pause">⏸ Pause</button>
     <button id="stop">■ Stop</button>
   </div>
   <div class="docs">
@@ -180,7 +182,9 @@
 <script>
 const $ = id => document.getElementById(id);
 const talk = $("talk"), statusEl = $("status"), replyEl = $("reply"),
-      youEl = $("you"), stopBtn = $("stop"), docsEl = $("docs"), chipsEl = $("chips");
+      youEl = $("you"), stopBtn = $("stop"), pauseBtn = $("pause"),
+      docsEl = $("docs"), chipsEl = $("chips");
+let paused = false;              // playback paused via the Pause button (clip held, loop parked)
 
 let listening = false, busy = false, stopped = false, usingBrowser = false;
 // ---- note-taking while reading a document ----
@@ -503,7 +507,7 @@ async function speakQueue(items) {
   stopped = false;
   items = items.map(t => typeof t === "string" ? { text: t, cache: false } : t)
                .filter(it => it && it.text && it.text.trim());
-  if (items.length) { stopBtn.classList.add("show"); talk.classList.add("busy"); talk.textContent = "Speaking…"; }
+  if (items.length) { showReadCtl(); talk.classList.add("busy"); talk.textContent = "Speaking…"; }
   let pending = items.length ? fetchClip(items[0]) : null;      // prefetch the first block
   for (let i = 0; i < items.length; i++) {
     const blob = await pending;
@@ -516,7 +520,7 @@ async function speakQueue(items) {
     URL.revokeObjectURL(url);
     if (stopped) break;
   }
-  stopBtn.classList.remove("show");
+  stopBtn.classList.remove("show"); resetPause();
   // Release the audio session as soon as Miles stops talking, so listening can resume.
   try { player.pause(); player.removeAttribute("src"); player.load(); } catch (e) {}
 }
@@ -552,7 +556,7 @@ function playUrl(url) {
     try { player.pause(); } catch (e) {}
     player.src = url;
     player.currentTime = 0;
-    player.play().catch(done);
+    if (!paused) player.play().catch(done);   // held if paused; the Pause button resumes it
   });
 }
 
@@ -569,8 +573,35 @@ function releasePlayer() {
   try { player.pause(); player.removeAttribute("src"); player.load(); } catch (e) {}
 }
 
+// Reset the Pause button to its idle state (not playing, not shown).
+function resetPause() {
+  paused = false;
+  pauseBtn.classList.remove("show", "paused");
+  pauseBtn.textContent = "⏸ Pause";
+}
+
+// Show the Stop + Pause controls at the start of speaking/reading.
+function showReadCtl() { resetPause(); stopBtn.classList.add("show"); pauseBtn.classList.add("show"); }
+
+// Toggle pause/resume of the clip playing right now. Pausing holds the <audio> element
+// and leaves the read loop parked on its await; resume just plays the held clip.
+pauseBtn.onclick = () => {
+  if (stopped) return;
+  paused = !paused;
+  if (paused) {
+    try { player.pause(); } catch (e) {}
+    pauseBtn.textContent = "▶ Resume"; pauseBtn.classList.add("paused");
+    setStatus("Paused.");
+  } else {
+    pauseBtn.textContent = "⏸ Pause"; pauseBtn.classList.remove("paused");
+    setStatus(reading ? "Reading… (tap the button to take a note)" : "Speaking…");
+    try { if (player.src) player.play().catch(() => {}); } catch (e) {}
+  }
+};
+
 function stopPlayback() {
   stopped = true;
+  resetPause();
   releasePlayer();
   if (curPlayResolve) { const r = curPlayResolve; curPlayResolve = null; r(); }
   stopBtn.classList.remove("show");
@@ -638,7 +669,7 @@ function readingBtn() {
 
 async function playDocument(name, title, chunks, autoAsk) {
   stopped = false; reading = true; curDoc = { name, title }; notePending = false;
-  stopBtn.classList.add("show");
+  showReadCtl();
   busyUI("Reading " + title + "…");
   await speakOne("Reading " + title + ".", false);
   let pending = chunks.length ? fetchClip({ text: chunks[0], cache: true }) : null;
@@ -668,7 +699,7 @@ async function playDocument(name, title, chunks, autoAsk) {
 function endRead() {
   reading = false; curDoc = null; curBlockIndex = -1; curBlockText = "";
   notePending = false;
-  talk.classList.remove("reading"); stopBtn.classList.remove("show");
+  talk.classList.remove("reading"); stopBtn.classList.remove("show"); resetPause();
   releasePlayer();
   loadDocuments();                 // refresh tiles so a newly-created 📓 (notes) shows up
 }
@@ -727,7 +758,7 @@ function setBusy(msg) { busy = true; talk.classList.add("busy"); talk.classList.
   talk.textContent = "…"; setStatus(msg); }
 function busyUI(msg) { busy = true; talk.classList.add("busy"); talk.textContent = "Speaking…"; setStatus(msg); }
 function reset(msg) { busy = false; listening = false; talk.classList.remove("busy", "listening", "reading");
-  talk.textContent = "Tap to talk"; setStatus(msg || "Tap the button and speak."); }
+  resetPause(); talk.textContent = "Tap to talk"; setStatus(msg || "Tap the button and speak."); }
 
 talk.onclick = () => {
   unlockAudio();                             // runs inside the tap gesture (iOS audio unlock)
